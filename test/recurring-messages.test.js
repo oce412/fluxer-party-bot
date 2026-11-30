@@ -36,7 +36,7 @@ test('anchors to the selected local clock time and accepts a start time already 
   const now = Date.parse('2026-11-30T12:15:00.000Z'); // 15:15 at UTC+3
   assert.equal(
     nextRecurringRunFromAnchor('1:00', 'UTC+3', 240, now),
-    '2026-11-30T14:00:00.000Z', // 17:00 local
+    '2026-11-30T14:00:00Z', // 17:00 local
   );
   assert.equal(
     nextRecurringRunFromAnchor('1:00', 'UTC+3', 1440, now),
@@ -48,7 +48,7 @@ test('uses the future local start time when it has not occurred yet', () => {
   const now = Date.parse('2026-11-30T12:15:00.000Z');
   assert.equal(
     nextRecurringRunFromAnchor('20:00', 'UTC+3', 300, now),
-    '2026-11-30T17:00:00.000Z',
+    '2026-11-30T17:00:00Z',
   );
 });
 
@@ -70,10 +70,10 @@ test('24-hour repetitions keep the configured local clock time across daylight-s
   const now = Date.parse('2026-03-28T00:00:00.000Z');
   assert.equal(
     nextRecurringRunFromAnchor('1:00', 'Europe/Amsterdam', 1440, now),
-    '2026-03-29T00:00:00.000Z',
+    '2026-03-29T00:00:00Z',
   );
   assert.equal(
     nextRecurringRun('2026-03-28T00:00:00.000Z', 1440, Date.parse('2026-03-29T00:30:00.000Z'), 'Europe/Amsterdam'),
-    '2026-03-29T23:00:00.000Z',
+    '2026-03-29T23:00:00Z',
   );
 });
