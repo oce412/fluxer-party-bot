@@ -165,6 +165,48 @@ export function buildEventAnnouncementEmbed(event, {
   });
 }
 
+export function buildRecurringMessageEmbed(schedule, {
+  intervalLabel = 'Every',
+  intervalValue = '4 hours',
+  nextLabel = 'Next delivery',
+  nextWhen = '—',
+  timeZoneLabel = 'Local start',
+  channelLabel = 'Channel',
+  footer = '',
+} = {}) {
+  const fields = [
+    {
+      name: text(intervalLabel, 'Every', 256),
+      value: text(intervalValue, '—', 300),
+      inline: true,
+    },
+    {
+      name: text(nextLabel, 'Next delivery', 256),
+      value: text(nextWhen, '—', 500),
+      inline: true,
+    },
+    {
+      name: text(timeZoneLabel, 'Local start', 256),
+      value: text(String(schedule?.startTime ?? '—') + ' · ' + String(schedule?.timeZone ?? 'UTC'), '—', 300),
+      inline: true,
+    },
+    {
+      name: text(channelLabel, 'Channel', 256),
+      value: text(schedule?.channelMention, '—', 300),
+      inline: true,
+    },
+  ];
+
+  return fitEmbed({
+    title: text(schedule?.title ? '📣 ' + schedule.title : '📣 Announcement', '📣 Announcement', 256),
+    ...(schedule?.description ? { description: text(schedule.description, '', 2048) } : {}),
+    ...eventImage(schedule),
+    color: EVENT_COLORS.scheduled,
+    fields,
+    footer: { text: text(footer || 'REPEATING MESSAGE · ' + (schedule?.id ?? 'unknown'), 'Repeating message', 512) },
+  });
+}
+
 export function buildEventDetailsEmbed(event, {
   communityName,
   channelMention,
