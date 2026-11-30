@@ -2,11 +2,13 @@ import { Client, Events, PermissionFlags } from '@fluxerjs/core';
 import { canContinueEventManagementSession, canManageEvent, findGuildScopedEvent, findUniqueEventById } from './src/authz.js';
 import { clearDmGuildContext, DM_GUILD_CONTEXT_TTL_MS, fetchGuildMemberSafely, getActiveDmGuildContext, peekDmGuildContext, resolveGuildSelection, setDmGuildContext } from './src/dm-context.js';
 import { getEventAttendees, getUpcomingEvents } from './src/event-list.js';
-import { buildEventAnnouncementEmbed, buildEventDetailsEmbed, buildUpcomingEventsEmbed } from './src/event-embeds.js';
+import { buildEventAnnouncementEmbed, buildEventDetailsEmbed, buildUpcomingEventsEmbed, buildRecurringMessageEmbed } from './src/event-embeds.js';
 import { startHealthServer } from './src/health.js';
 import { isGatewayConnectionHealthy } from './src/gateway-health.js';
 import { log, logConsoleStyle } from './src/logger.js';
 import { DateTime } from 'luxon';
+import { parseRecurringInterval, parseRecurringStartTime, nextRecurringRun, nextRecurringRunFromAnchor } from './src/recurring-messages.js';
+import { downloadImageAttachment, findImageAttachment, normalizeHostedImageUrl } from './src/image-input.js';
 import { randomUUID } from 'node:crypto';
 import { availableLocales, hasLocale, localeMetadata, translate as translateText } from './src/i18n.js';
 import { getEventStartNoticeRecipients, getReminderWindow, hasActivePublishedOccurrence, shouldQueueEventStartNotice } from './src/lifecycle.js';
@@ -14,14 +16,21 @@ import { isSupportedTimeZone, normalizeFixedOffsetTimeZone, normalizeLocalDateTi
 import { compactNoticeOutbox, completeNoticeIfDelivered, createNoticeJob, markNoticeDelivered } from './src/notices.js';
 import {
   addEvents,
+  addMediaAsset,
+  addScheduledMessage,
   allEvents,
+  allScheduledMessages,
   closeStore,
   deleteGuildData,
   getGuildSettings,
+  getMediaAsset,
   getUserTimeZone,
   initStore,
   isStoreHealthy,
   saveEvents,
+  saveScheduledMessages,
+  removeScheduledMessage,
+  removeMediaAsset,
   setUserTimeZone,
   updateGuildSettings,
 } from './src/store.js';
@@ -214,6 +223,7 @@ const publishingEventIds = new Set();
 const setupSessions = new Map();
 const hostManageSessions = new Map();
 const eventCreateSessions = new Map();
+const recurringMessageSessions = new Map();
 const dmGuildContexts = new Map();
 const dmGuildSelectionSessions = new Map();
 const SETUP_SESSION_TTL_MS = 30 * 60 * 1000;
@@ -221,7 +231,9 @@ const MAX_DM_GUILD_OPTIONS = 20;
 const DM_GUILD_LOOKUP_CONCURRENCY = 5;
 const DM_GUILD_SELECTION_SESSION_TTL_MS = DM_GUILD_CONTEXT_TTL_MS;
 const EVENT_CREATE_SESSION_TTL_MS = 30 * 60 * 1000;
-const EVENT_CREATE_STEPS = ['dateTime', 'timeZone', 'limit', 'repeat', 'duration', 'notifyOnStart', 'title', 'description', 'confirm'];
+const RECURRING_MESSAGE_SESSION_TTL_MS = 30 * 60 * 1000;
+const RECURRING_MESSAGE_STEPS = ['channel', 'interval', 'startTime', 'timeZone', 'title', 'description', 'image', 'confirm'];
+const EVENT_CREATE_STEPS = ['dateTime', 'timeZone', 'limit', 'repeat', 'duration', 'notifyOnStart', 'title', 'description', 'image', 'confirm'];
 const SETUP_FLOW_STEPS = ['channel', 'timezone', 'language', 'duration', 'dmControls'];
 
 client.on(Events.Error, (error) => {
@@ -295,8 +307,8 @@ client.on(Events.GuildDelete, async (guild) => {
 
 client.on(Events.MessageCreate, async (message) => {
   try {
-    if (message.author?.bot || !message.content) return;
-    const text = message.content.trim();
+    if (message.author?.bot || (!message.content && collectionValues(message.attachments).length === 0)) return;
+    const text = String(message.content ?? '').trim();
 
     if (text.toLowerCase() === '!ping') {
       await safeReply(message, t('ping', {}, message.guildId));
@@ -307,6 +319,10 @@ client.on(Events.MessageCreate, async (message) => {
     if (!message.guildId && !rootMatch) {
       if (eventCreateSessions.has(message.author.id)) {
         await handleEventCreateWizardAnswer(message, text);
+        return;
+      }
+      if (recurringMessageSessions.has(message.author.id)) {
+        await handleRecurringMessageWizardAnswer(message, text);
         return;
       }
       if (hostManageSessions.has(message.author.id)) {
@@ -336,20 +352,33 @@ client.on(Events.MessageCreate, async (message) => {
       ['записаться', 'rsvp'], ['статус', 'rsvp'], ['управление', 'manage'], ['меню', 'manage'],
       ['server', 'server'], ['servers', 'server'], ['community', 'server'], ['communities', 'server'],
       ['сервер', 'server'], ['сообщество', 'server'], ['сообщества', 'server'],
+      ['повтор', 'repeat'], ['повторсообщение', 'repeat'],
     ]);
     const command = aliases.get(rawCommand) ?? rawCommand;
 
     if (!message.guildId) {
       // A new root command intentionally leaves the current creation conversation.
       // Plain-text replies continue to belong to the active wizard; explicit commands do not.
-      const startsOrRestartsWizard = command === 'create'
-        && (!tail || ['wizard', 'мастер', 'guided'].includes(tail.toLowerCase()));
+      const startsOrRestartsWizard = (command === 'create'
+        && (!tail || ['wizard', 'мастер', 'guided'].includes(tail.toLowerCase())))
+        || (command === 'repeat' && (!tail || ['wizard', 'мастер', 'guided', 'add'].includes(tail.toLowerCase())));
       if (eventCreateSessions.has(message.author.id)
         && !startsOrRestartsWizard
         && !(command === 'cancel' && !tail)) {
+        const interruptedSession = eventCreateSessions.get(message.author.id);
+        if (interruptedSession?.values?.imageAssetId) await removeMediaAsset(interruptedSession.values.imageAssetId).catch(() => {});
         eventCreateSessions.delete(message.author.id);
         clearDmGuildContext(dmGuildContexts, message.author.id);
         await message.author.send(t('createWizardCancelled', {}, null));
+      }
+      if (recurringMessageSessions.has(message.author.id)
+        && !startsOrRestartsWizard
+        && !(command === 'cancel' && !tail)) {
+        const interruptedSession = recurringMessageSessions.get(message.author.id);
+        if (interruptedSession?.values?.imageAssetId) await removeMediaAsset(interruptedSession.values.imageAssetId).catch(() => {});
+        recurringMessageSessions.delete(message.author.id);
+        clearDmGuildContext(dmGuildContexts, message.author.id);
+        await message.author.send(t('repeatWizardCancelled', {}, interruptedSession.guildId));
       }
       if (command === 'language') {
         await languageSupportCommand(message, tail, null);
@@ -361,6 +390,12 @@ client.on(Events.MessageCreate, async (message) => {
         eventCreateSessions.delete(message.author.id);
         clearDmGuildContext(dmGuildContexts, message.author.id);
         await message.author.send(t('createWizardCancelled', {}, null));
+      } else if (command === 'cancel' && !tail && recurringMessageSessions.has(message.author.id)) {
+        const session = recurringMessageSessions.get(message.author.id);
+        recurringMessageSessions.delete(message.author.id);
+        if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
+        clearDmGuildContext(dmGuildContexts, message.author.id);
+        await message.author.send(t('repeatWizardCancelled', {}, session.guildId));
       } else if (command === 'manage') {
         // Event IDs are globally unique. Resolve directly, then authorize against the event's community.
         await startEventManagement(message, tail, null);
@@ -370,7 +405,7 @@ client.on(Events.MessageCreate, async (message) => {
       } else if (['cancel', 'отмена', 'стоп'].includes(command) && setupSessions.has(message.author.id)) {
         setupSessions.delete(message.author.id);
         await message.author.send(t('setupWizardCancelled', {}, null));
-      } else if (['create', 'list', 'info', 'rsvp', 'cancel', 'myzone'].includes(command)) {
+      } else if (['create', 'list', 'info', 'rsvp', 'cancel', 'myzone', 'repeat'].includes(command)) {
         await selectDmGuild(message, command, tail);
       } else if (command === 'zones') {
         await privateResponse(message, t('zones', {}, null));
@@ -384,7 +419,7 @@ client.on(Events.MessageCreate, async (message) => {
 
     switch (command) {
       case 'help':
-        await privateResponse(message, t('help', {}, message.guildId));
+        await privateResponse(message, t('help', { exampleDateTime: formatNextFridayExample(message.guildId) }, message.guildId));
         break;
       case 'create':
         if (!tail || ['wizard', 'мастер', 'guided'].includes(tail.toLowerCase())) {
@@ -421,6 +456,9 @@ client.on(Events.MessageCreate, async (message) => {
         break;
       case 'language':
         await languageSupportCommand(message, tail, message.guildId);
+        break;
+      case 'repeat':
+        await recurringMessageCommand(message, tail, message.guildId);
         break;
       default:
         await privateResponse(message, t('unknownCommand', { command: rawCommand }, message.guildId));
@@ -768,9 +806,10 @@ async function dispatchDmEventCommand(message, command, rawArguments, guildId) {
       } else if (rawArguments.includes('|')) {
         await createEventSeries(message, rawArguments, guildId);
       } else {
-        await message.author.send(t('createUsage', {}, guildId));
+        await message.author.send(t('createUsage', { exampleDateTime: formatNextFridayExample(guildId) }, guildId));
       }
       break;
+    case 'repeat': await recurringMessageCommand(message, rawArguments, guildId); break;
     case 'list': await listEvents(message, guildId); break;
     case 'info': await showEventInfo(message, rawArguments, guildId); break;
     case 'rsvp': await commandRsvp(message, rawArguments, guildId); break;
@@ -1224,6 +1263,506 @@ async function isServerAdmin(message) {
   }
 }
 
+
+async function resolveMessageImage(message, guildId, rawInput = '') {
+  const input = String(rawInput ?? '').trim();
+  if (input) {
+    const hostedUrl = normalizeHostedImageUrl(input);
+    if (hostedUrl) return { imageUrl: hostedUrl, mediaAssetId: null, imageFilename: null };
+  }
+
+  const attachment = findImageAttachment(message);
+  if (attachment) {
+    const downloaded = await downloadImageAttachment(attachment);
+    const mediaAssetId = randomUUID().replaceAll('-', '');
+    const extension = downloaded.filename.split('.').pop();
+    const imageFilename = 'image-' + mediaAssetId.slice(0, 12) + '.' + extension;
+    await addMediaAsset({
+      id: mediaAssetId,
+      guildId,
+      filename: imageFilename,
+      contentType: downloaded.contentType,
+      data: downloaded.data,
+    });
+    return { imageUrl: null, mediaAssetId, imageFilename };
+  }
+
+  if (input) throw new TypeError('Provide a direct HTTPS image URL or attach a supported image file.');
+  return { imageUrl: null, mediaAssetId: null, imageFilename: null };
+}
+
+function formatNextFridayExample(guildId) {
+  const zone = configForGuild(guildId).defaultTimeZone;
+  const today = DateTime.utc().setZone(zone).startOf('day');
+  const daysUntilFriday = ((5 - today.weekday + 7) % 7) || 7;
+  return today.plus({ days: daysUntilFriday }).set({ hour: 17, minute: 15 }).toFormat('yyyy-MM-dd HH:mm');
+}
+
+function resolveRecurringChannel(guildId, channelInput, preferredChannelId = null, channelOptions = null) {
+  const guild = getCollectionItem(client.guilds, guildId)
+    ?? getCollectionItem(client.guilds?.cache, guildId);
+  const options = channelOptions ?? listSetupChannels(guild, preferredChannelId, configForGuild(guildId).announcementChannelId);
+  const input = String(channelInput ?? '').trim();
+  const normalized = input.replace(/^<#(\d+)>$/, '$1').replace(/^#/, '').toLowerCase();
+  if (!input || ['-', 'default', 'current', 'канал'].includes(normalized)) {
+    const preferred = options.find((channel) => String(channel.id) === String(preferredChannelId));
+    const configured = options.find((channel) => String(channel.id) === String(configForGuild(guildId).announcementChannelId));
+    return preferred ?? configured ?? options[0] ?? null;
+  }
+  const index = Number(input);
+  if (Number.isInteger(index) && index >= 1 && index <= options.length) return options[index - 1];
+  return options.find((channel) => String(channel.id) === normalized)
+    ?? options.find((channel) => String(channel.name ?? '').toLowerCase() === normalized)
+    ?? null;
+}
+
+async function createRecurringMessageSchedule(message, guildId, values) {
+  const existing = allScheduledMessages().filter((item) => String(item.guildId) === String(guildId));
+  if (existing.length >= 10) {
+    await privateResponse(message, t('repeatLimitReached', {}, guildId));
+    if (values.imageAssetId) await removeMediaAsset(values.imageAssetId).catch(() => {});
+    return false;
+  }
+  let id;
+  do {
+    id = randomUUID().replaceAll('-', '').slice(0, 8).toUpperCase();
+  } while (allScheduledMessages().some((item) => item.id === id) || allEvents().some((item) => item.id === id));
+
+  let nextRunAt;
+  try {
+    nextRunAt = nextRecurringRunFromAnchor(values.startTime, values.timeZone, values.intervalMinutes);
+  } catch {
+    await privateResponse(message, t('repeatTimeInvalid', {}, guildId));
+    if (values.imageAssetId) await removeMediaAsset(values.imageAssetId).catch(() => {});
+    return false;
+  }
+
+  const schedule = {
+    id,
+    guildId,
+    channelId: values.channelId,
+    title: values.title,
+    description: values.description,
+    intervalMinutes: values.intervalMinutes,
+    startTime: values.startTime,
+    timeZone: values.timeZone,
+    nextRunAt,
+    enabled: true,
+    imageUrl: values.imageUrl,
+    mediaAssetId: values.imageAssetId,
+    imageFilename: values.imageFilename,
+    createdAt: DateTime.utc().toISO({ suppressMilliseconds: true }),
+    createdBy: message.author.id,
+    lastSentAt: null,
+  };
+  try {
+    await addScheduledMessage(schedule);
+  } catch (error) {
+    if (values.imageAssetId) await removeMediaAsset(values.imageAssetId).catch(() => {});
+    throw error;
+  }
+  await privateResponse(message, t('repeatAdded', {
+    id,
+    interval: formatDuration(schedule.intervalMinutes, guildId),
+    startTime: schedule.startTime,
+    zone: schedule.timeZone,
+    next: timestampTag({ startsAt: nextRunAt }, 'F'),
+    channel: '<#' + schedule.channelId + '>',
+  }, guildId));
+  return true;
+}
+
+async function recurringMessageCommand(message, rawArguments, guildId) {
+  if (!guildId || !(await isUserAdminInGuild(guildId, message.author.id))) {
+    await privateResponse(message, t('adminOnly', {}, guildId));
+    return;
+  }
+  if (!message.guildId && !configForGuild(guildId).dmControlsEnabled) {
+    await message.author.send(t('dmControlsDisabled', {}, guildId));
+    return;
+  }
+
+  const raw = String(rawArguments ?? '').trim();
+  const fields = raw.split('|').map((field) => field.trim());
+  const header = fields[0].split(/\s+/).filter(Boolean);
+  const action = (header[0] ?? 'help').toLowerCase();
+
+  if (!raw || action === 'wizard' || (action === 'add' && fields.length === 1)) {
+    await startRecurringMessageWizard(message, guildId);
+    return;
+  }
+  if (action === 'help') {
+    await privateResponse(message, t('repeatUsage', {}, guildId));
+    return;
+  }
+  if (action === 'list') {
+    if (header.length !== 1 || fields.length !== 1) {
+      await privateResponse(message, t('repeatUsage', {}, guildId));
+      return;
+    }
+    const schedules = allScheduledMessages().filter((item) => String(item.guildId) === String(guildId));
+    if (!schedules.length) {
+      await privateResponse(message, t('repeatNoSchedules', {}, guildId));
+      return;
+    }
+    const lines = schedules
+      .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))
+      .map((item) => t('repeatListItem', {
+        id: item.id,
+        title: item.title ?? item.content ?? '—',
+        interval: formatDuration(item.intervalMinutes, guildId),
+        startTime: item.startTime ?? '—',
+        zone: item.timeZone ?? 'UTC',
+        next: timestampTag({ startsAt: item.nextRunAt }, 'F'),
+        channel: '<#' + item.channelId + '>',
+      }, guildId));
+    await privateResponse(message, t('repeatListHeader', {}, guildId) + '\n' + lines.join('\n'));
+    return;
+  }
+  if (action === 'remove') {
+    if (header.length !== 2 || fields.length !== 1) {
+      await privateResponse(message, t('repeatUsage', {}, guildId));
+      return;
+    }
+    const removed = await removeScheduledMessage(header[1], guildId);
+    await privateResponse(message, removed
+      ? t('repeatRemoved', { id: removed.id }, guildId)
+      : t('repeatNotFound', {}, guildId));
+    return;
+  }
+  if (action !== 'add' || header.length !== 1 || fields.length < 4 || fields.length > 8) {
+    await privateResponse(message, t('repeatUsage', {}, guildId));
+    return;
+  }
+
+  const title = fields[1] ?? '';
+  const intervalMinutes = parseRecurringInterval(fields[2]);
+  const start = parseRecurringStartTime(fields[3]);
+  const requestedZone = fields[4] || 'default';
+  const timeZone = resolveTimeZone(
+    start?.timeZoneInput && ['default', '-', ''].includes(requestedZone.toLowerCase()) ? start.timeZoneInput : requestedZone,
+    guildId,
+  );
+  const description = ['-', 'none'].includes((fields[5] ?? '').toLowerCase()) ? '' : (fields[5] ?? '');
+  const channelInput = fields[6] ?? 'default';
+  const imageInput = ['-', 'none'].includes(String(fields[7] ?? '').toLowerCase()) ? '' : (fields[7] ?? '');
+
+  if (!title || title.length > 100) {
+    await privateResponse(message, t('titleInvalid', {}, guildId));
+    return;
+  }
+  if (!intervalMinutes) {
+    await privateResponse(message, t('repeatIntervalInvalid', {}, guildId));
+    return;
+  }
+  if (!start) {
+    await privateResponse(message, t('repeatTimeInvalid', {}, guildId));
+    return;
+  }
+  if (!validTimeZone(timeZone)) {
+    await privateResponse(message, t('zoneInvalid', { zone: requestedZone }, guildId));
+    return;
+  }
+  if (description.length > 700) {
+    await privateResponse(message, t('descriptionInvalid', {}, guildId));
+    return;
+  }
+
+  const guild = getCollectionItem(client.guilds, guildId)
+    ?? getCollectionItem(client.guilds?.cache, guildId)
+    ?? await client.guilds.fetch(guildId).catch(() => null);
+  const channels = listSetupChannels(guild, message.guildId === guildId ? message.channelId : null, configForGuild(guildId).announcementChannelId);
+  const channel = resolveRecurringChannel(guildId, channelInput,
+    message.guildId === guildId ? message.channelId : configForGuild(guildId).announcementChannelId, channels);
+  if (!channel) {
+    await privateResponse(message, t('repeatChannelInvalid', {}, guildId));
+    return;
+  }
+
+  let image;
+  try {
+    image = await resolveMessageImage(message, guildId, imageInput);
+  } catch {
+    await privateResponse(message, t('imageInvalid', {}, guildId));
+    return;
+  }
+  await createRecurringMessageSchedule(message, guildId, {
+    channelId: channel.id,
+    title,
+    description,
+    intervalMinutes,
+    startTime: start.startTime,
+    timeZone,
+    imageUrl: image.imageUrl,
+    imageAssetId: image.mediaAssetId,
+    imageFilename: image.imageFilename,
+  });
+}
+
+async function startRecurringMessageWizard(message, guildId) {
+  if (message.guildId && !configForGuild(guildId).dmControlsEnabled) {
+    await privateResponse(message, t('dmControlsOptInRequired', {}, guildId));
+    return;
+  }
+  if (!(await isUserAdminInGuild(guildId, message.author.id))) {
+    await privateResponse(message, t('adminOnly', {}, guildId));
+    return;
+  }
+  const existing = recurringMessageSessions.get(message.author.id);
+  if (existing?.values?.imageAssetId) await removeMediaAsset(existing.values.imageAssetId).catch(() => {});
+  const previousEventSession = eventCreateSessions.get(message.author.id);
+  if (previousEventSession?.values?.imageAssetId) await removeMediaAsset(previousEventSession.values.imageAssetId).catch(() => {});
+  const guild = getCollectionItem(client.guilds, guildId)
+    ?? getCollectionItem(client.guilds?.cache, guildId)
+    ?? await client.guilds.fetch(guildId).catch(() => null);
+  if (!guild) {
+    await privateResponse(message, t('repeatChannelInvalid', {}, guildId));
+    return;
+  }
+
+  const channelOptions = listSetupChannels(
+    guild,
+    message.guildId === guildId ? message.channelId : null,
+    configForGuild(guildId).announcementChannelId,
+  );
+  const preferredChannel = channelOptions.find((channel) => String(channel.id) === String(message.channelId))
+    ?? channelOptions.find((channel) => String(channel.id) === String(configForGuild(guildId).announcementChannelId))
+    ?? channelOptions[0]
+    ?? null;
+  if (!channelOptions.length) {
+    await privateResponse(message, t('repeatChannelInvalid', {}, guildId));
+    return;
+  }
+
+  eventCreateSessions.delete(message.author.id);
+  setupSessions.delete(message.author.id);
+  hostManageSessions.delete(message.author.id);
+  dmGuildSelectionSessions.delete(message.author.id);
+  setDmGuildContext(dmGuildContexts, message.author.id, guildId, { pinned: true });
+
+  const session = {
+    guildId,
+    communityName: guild.name ?? guildId,
+    channelOptions,
+    steps: [...RECURRING_MESSAGE_STEPS],
+    stepIndex: 0,
+    values: {
+      channelId: preferredChannel?.id ?? null,
+      intervalMinutes: 240,
+      startTime: '09:00',
+      timeZone: configForGuild(guildId).defaultTimeZone,
+      title: '',
+      description: '',
+      imageUrl: null,
+      imageAssetId: null,
+      imageFilename: null,
+    },
+    expiresAt: Date.now() + RECURRING_MESSAGE_SESSION_TTL_MS,
+  };
+  recurringMessageSessions.set(message.author.id, session);
+  try {
+    await message.author.send(t('repeatWizardIntro', { community: session.communityName }, guildId));
+    await promptRecurringMessageWizardStep(message.author, session);
+    if (message.guildId) await tryDeleteCommand(message);
+  } catch (error) {
+    recurringMessageSessions.delete(message.author.id);
+    clearDmGuildContext(dmGuildContexts, message.author.id);
+    logConsoleStyle('warn', '[Recurring message wizard DM failed]', error?.message ?? error);
+    if (message.guildId) await privateResponse(message, t('dmFailed', {}, guildId), { deleteCommand: false });
+    else await message.author.send(t('dmFailed', {}, guildId)).catch(() => {});
+  }
+}
+
+async function promptRecurringMessageWizardStep(user, session) {
+  session.expiresAt = Date.now() + RECURRING_MESSAGE_SESSION_TTL_MS;
+  const guildId = session.guildId;
+  const values = session.values;
+  const step = session.steps[session.stepIndex];
+  if (step === 'channel') {
+    const channels = session.channelOptions.slice(0, 25);
+    const list = channels.map((channel, index) => (index + 1) + '. #' + channel.name).join('\n');
+    await user.send(t('repeatWizardAskChannel', {
+      channels: list,
+      current: values.channelId ? '<#' + values.channelId + '>' : '—',
+    }, guildId));
+  } else if (step === 'interval') {
+    await user.send(t('repeatWizardAskInterval', {
+      current: formatDuration(values.intervalMinutes, guildId),
+    }, guildId));
+  } else if (step === 'startTime') {
+    await user.send(t('repeatWizardAskStartTime', {
+      current: values.startTime,
+      zone: values.timeZone,
+    }, guildId));
+  } else if (step === 'timeZone') {
+    await user.send(t('repeatWizardAskTimezone', { zone: values.timeZone }, guildId));
+  } else if (step === 'title') {
+    await user.send(t('repeatWizardAskTitle', { current: values.title || '—' }, guildId));
+  } else if (step === 'description') {
+    await user.send(t('repeatWizardAskDescription', { current: values.description || '—' }, guildId));
+  } else if (step === 'image') {
+    await user.send(t('createWizardAskImage', {}, guildId));
+  } else if (step === 'confirm') {
+    const channel = session.channelOptions.find((item) => String(item.id) === String(values.channelId));
+    let next;
+    try {
+      next = nextRecurringRunFromAnchor(values.startTime, values.timeZone, values.intervalMinutes);
+    } catch {
+      next = null;
+    }
+    await user.send(t('repeatWizardPreview', {
+      community: session.communityName,
+      channel: channel ? '<#' + channel.id + '>' : '—',
+      title: values.title,
+      interval: formatDuration(values.intervalMinutes, guildId),
+      startTime: values.startTime,
+      zone: values.timeZone,
+      next: next ? timestampTag({ startsAt: next }, 'F') : '—',
+      description: values.description || t('noDescription', {}, guildId),
+    }, guildId) + '\n\n' + t('createWizardConfirm', {}, guildId) + '\n\n' + t('createWizardBackHint', {}, guildId));
+  }
+}
+
+async function handleRecurringMessageWizardAnswer(message, rawInput) {
+  const userId = message.author.id;
+  const session = recurringMessageSessions.get(userId);
+  if (!session) return;
+  if (session.expiresAt <= Date.now()) {
+    recurringMessageSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
+    clearDmGuildContext(dmGuildContexts, userId);
+    await message.author.send(t('repeatWizardExpired', {}, session.guildId));
+    return;
+  }
+  if (!(await isUserMemberInGuild(session.guildId, userId))
+    || !(await isUserAdminInGuild(session.guildId, userId))) {
+    recurringMessageSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
+    clearDmGuildContext(dmGuildContexts, userId);
+    await message.author.send(t('adminOnly', {}, session.guildId));
+    return;
+  }
+
+  const guildId = session.guildId;
+  const input = String(rawInput ?? '').trim();
+  const normalized = input.toLowerCase();
+  const step = session.steps[session.stepIndex];
+  if (['cancel', 'отмена', 'стоп', 'stop'].includes(normalized)) {
+    recurringMessageSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
+    clearDmGuildContext(dmGuildContexts, userId);
+    await message.author.send(t('repeatWizardCancelled', {}, guildId));
+    return;
+  }
+  if (['back', 'назад'].includes(normalized)) {
+    if (session.stepIndex === 0) {
+      await message.author.send(t('createWizardFirstStep', {}, guildId));
+      return;
+    }
+    session.stepIndex -= 1;
+    await promptRecurringMessageWizardStep(message.author, session);
+    return;
+  }
+
+  const skip = ['', 'skip', 'default', 'по умолчанию', 'пропустить', 'server', 'community', 'guild', 'сервер', 'сообщество', '-', 'none'].includes(normalized);
+  if (step === 'channel') {
+    const selected = resolveRecurringChannel(guildId, skip ? 'default' : input, null, session.channelOptions);
+    if (!selected) {
+      await message.author.send(t('repeatWizardChannelInvalid', {
+        channels: session.channelOptions.slice(0, 25).map((channel, index) => (index + 1) + '. #' + channel.name).join('\n'),
+      }, guildId));
+      return;
+    }
+    session.values.channelId = selected.id;
+  } else if (step === 'interval') {
+    const intervalMinutes = parseRecurringInterval(skip ? '4h' : input);
+    if (!intervalMinutes) {
+      await message.author.send(t('repeatIntervalInvalid', {}, guildId));
+      return;
+    }
+    session.values.intervalMinutes = intervalMinutes;
+  } else if (step === 'startTime') {
+    const parsed = parseRecurringStartTime(skip ? session.values.startTime : input);
+    if (!parsed) {
+      await message.author.send(t('repeatTimeInvalid', {}, guildId));
+      return;
+    }
+    session.values.startTime = parsed.startTime;
+    if (parsed.timeZoneInput) {
+      const zone = resolveTimeZone(parsed.timeZoneInput, guildId);
+      if (!validTimeZone(zone)) {
+        await message.author.send(t('zoneInvalid', { zone: parsed.timeZoneInput }, guildId));
+        return;
+      }
+      session.values.timeZone = zone;
+    }
+  } else if (step === 'timeZone') {
+    const timeZone = skip ? session.values.timeZone : resolveTimeZone(input, guildId);
+    if (!validTimeZone(timeZone)) {
+      await message.author.send(t('zoneInvalid', { zone: input }, guildId));
+      return;
+    }
+    session.values.timeZone = timeZone;
+  } else if (step === 'title') {
+    if (!input || input.length > 100) {
+      await message.author.send(t('titleInvalid', {}, guildId));
+      return;
+    }
+    session.values.title = input;
+  } else if (step === 'description') {
+    const description = skip ? '' : input;
+    if (description.length > 700) {
+      await message.author.send(t('descriptionInvalid', {}, guildId));
+      return;
+    }
+    session.values.description = description;
+  } else if (step === 'image') {
+    const previousAssetId = session.values.imageAssetId;
+    const skipImage = ['-', 'none', 'skip', 'пропустить', 'нет'].includes(normalized);
+    if (skipImage) {
+      session.values.imageUrl = null;
+      session.values.imageAssetId = null;
+      session.values.imageFilename = null;
+      if (previousAssetId) await removeMediaAsset(previousAssetId).catch(() => {});
+    } else {
+      try {
+        const image = await resolveMessageImage(message, guildId, input);
+        session.values.imageUrl = image.imageUrl;
+        session.values.imageAssetId = image.mediaAssetId;
+        session.values.imageFilename = image.imageFilename;
+        if (previousAssetId && previousAssetId !== image.mediaAssetId) await removeMediaAsset(previousAssetId).catch(() => {});
+      } catch {
+        await message.author.send(t('imageInvalid', {}, guildId));
+        return;
+      }
+    }
+  } else if (step === 'confirm') {
+    if (['yes', 'y', 'да', 'confirm', 'publish', 'создать'].includes(normalized)) {
+      recurringMessageSessions.delete(userId);
+      try {
+        await createRecurringMessageSchedule(message, guildId, session.values);
+      } finally {
+        clearDmGuildContext(dmGuildContexts, userId);
+      }
+      return;
+    }
+    if (['no', 'n', 'нет', 'abort', 'отменить'].includes(normalized)) {
+      recurringMessageSessions.delete(userId);
+      if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
+      clearDmGuildContext(dmGuildContexts, userId);
+      await message.author.send(t('repeatWizardCancelled', {}, guildId));
+      return;
+    }
+    await message.author.send(t('createWizardConfirm', {}, guildId));
+    return;
+  }
+
+  session.stepIndex += 1;
+  session.expiresAt = Date.now() + RECURRING_MESSAGE_SESSION_TTL_MS;
+  await promptRecurringMessageWizardStep(message.author, session);
+}
+
+
 async function myZoneCommand(message, rawZone, guildId = message.guildId) {
   const input = rawZone.trim();
   const current = getUserTimeZone(guildId, message.author.id);
@@ -1286,6 +1825,8 @@ function safeConfiguredFormUrl(rawValue) {
 }
 
 async function startEventCreationWizard(message, guildId) {
+  const previousSession = eventCreateSessions.get(message.author.id);
+  if (previousSession?.values?.imageAssetId) await removeMediaAsset(previousSession.values.imageAssetId).catch(() => {});
   if (message.guildId && !configForGuild(guildId).dmControlsEnabled) {
     await privateResponse(message, t('dmControlsOptInRequired', {}, guildId));
     return;
@@ -1323,6 +1864,9 @@ async function startEventCreationWizard(message, guildId) {
       notifyOnStart: false,
       title: '',
       description: '',
+      imageUrl: null,
+      imageAssetId: null,
+      imageFilename: null,
     },
     expiresAt: Date.now() + EVENT_CREATE_SESSION_TTL_MS,
   };
@@ -1351,7 +1895,7 @@ async function promptEventCreateWizardStep(user, session) {
   const step = session.steps[session.stepIndex];
 
   if (step === 'dateTime') {
-    await user.send(t('createWizardAskDate', {}, guildId));
+    await user.send(t('createWizardAskDate', { exampleDateTime: formatNextFridayExample(guildId) }, guildId));
   } else if (step === 'timeZone') {
     await user.send(t('createWizardAskTimezone', { zone: values.timeZone }, guildId));
   } else if (step === 'limit') {
@@ -1370,6 +1914,8 @@ async function promptEventCreateWizardStep(user, session) {
     await user.send(t('createWizardAskTitle', { current: values.title || '—' }, guildId));
   } else if (step === 'description') {
     await user.send(t('createWizardAskDescription', { current: values.description || '—' }, guildId));
+  } else if (step === 'image') {
+    await user.send(t('createWizardAskImage', {}, guildId));
   } else if (step === 'confirm') {
     const zonedStart = DateTime.fromFormat(values.dateTime, 'yyyy-MM-dd HH:mm', {
       zone: values.timeZone,
@@ -1404,6 +1950,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 
   if (session.expiresAt <= Date.now()) {
     eventCreateSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
     clearDmGuildContext(dmGuildContexts, userId);
     await message.author.send(t('createWizardExpired', {}, session.guildId));
     return;
@@ -1411,6 +1958,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 
   if (!(await isUserMemberInGuild(session.guildId, userId))) {
     eventCreateSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
     clearDmGuildContext(dmGuildContexts, userId);
     await message.author.send(t('dmServerNotMember', { guild: session.guildId }, null));
     return;
@@ -1423,6 +1971,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 
   if (['cancel', 'отмена', 'стоп', 'stop'].includes(normalized)) {
     eventCreateSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
     clearDmGuildContext(dmGuildContexts, userId);
     await message.author.send(t('createWizardCancelled', {}, guildId));
     return;
@@ -1443,7 +1992,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
   if (step === 'dateTime') {
     const dateTime = normalizeLocalDateTimeInput(input);
     if (!dateTime) {
-      await message.author.send(t('dateInvalid', {}, guildId));
+      await message.author.send(t('dateInvalid', { exampleDateTime: formatNextFridayExample(guildId) }, guildId));
       return;
     }
     session.values.dateTime = dateTime;
@@ -1515,6 +2064,27 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
       return;
     }
     session.values.description = description;
+  } else if (step === 'image') {
+      const previousAssetId = session.values.imageAssetId;
+    if (['-', 'none', 'skip', 'пропустить', 'нет'].includes(normalized)) {
+      session.values.imageUrl = null;
+      session.values.imageAssetId = null;
+      session.values.imageFilename = null;
+      if (previousAssetId) await removeMediaAsset(previousAssetId).catch(() => {});
+    } else {
+      try {
+        const image = await resolveMessageImage(message, guildId, input);
+        session.values.imageUrl = image.imageUrl;
+        session.values.imageAssetId = image.mediaAssetId;
+        session.values.imageFilename = image.imageFilename;
+        if (previousAssetId && previousAssetId !== image.mediaAssetId) {
+          await removeMediaAsset(previousAssetId).catch(() => {});
+        }
+      } catch {
+        await message.author.send(t('imageInvalid', {}, guildId));
+        return;
+      }
+    }
   } else if (step === 'confirm') {
     if (['yes', 'y', 'да', 'confirm', 'publish', 'создать'].includes(normalized)) {
       const zonedStart = DateTime.fromFormat(session.values.dateTime, 'yyyy-MM-dd HH:mm', {
@@ -1541,6 +2111,9 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
           durationMinutes: session.values.durationMinutes,
           durationWasDefaulted: session.values.durationWasDefaulted,
           notifyOnStart: session.values.notifyOnStart,
+          imageUrl: session.values.imageUrl,
+          mediaAssetId: session.values.imageAssetId,
+          imageFilename: session.values.imageFilename,
         });
       } finally {
         clearDmGuildContext(dmGuildContexts, userId);
@@ -1549,6 +2122,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
     }
     if (['no', 'n', 'нет', 'abort', 'отменить'].includes(normalized)) {
       eventCreateSessions.delete(userId);
+      if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
       clearDmGuildContext(dmGuildContexts, userId);
       await message.author.send(t('createWizardCancelled', {}, guildId));
       return;
@@ -1565,13 +2139,14 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 async function createEventSeries(message, rawArguments, guildId = message.guildId) {
   const raw = String(rawArguments ?? '').trim().replace(/^\|/, '').trim();
   const fields = raw.split('|').map((field) => field.trim());
-  if (fields.length < 6 || fields.length > 8) {
+  if (fields.length < 6 || fields.length > 9) {
     await replyCreateError(message, t('createUsage', {}, guildId), guildId);
     return;
   }
   const [title, dateInput, rawTimeZone, maxInput, descriptionInput, repeatInput] = fields;
   let durationInput = fields[6];
   let notifyStartInput = fields[7];
+  const imageInput = fields[8] ?? '';
   if (fields.length === 7 && ['yes', 'no', 'да', 'нет', 'true', 'false', 'on', 'off'].includes(String(fields[6] ?? '').toLowerCase())) {
     notifyStartInput = fields[6];
     durationInput = '';
@@ -1599,7 +2174,7 @@ async function createEventSeries(message, rawArguments, guildId = message.guildI
   }
   const normalizedDateInput = normalizeLocalDateTimeInput(dateInput);
   if (!normalizedDateInput) {
-    await replyCreateError(message, t('dateInvalid', {}, guildId), guildId);
+    await replyCreateError(message, t('dateInvalid', { exampleDateTime: formatNextFridayExample(guildId) }, guildId), guildId);
     return;
   }
   const zonedStart = DateTime.fromFormat(normalizedDateInput, 'yyyy-MM-dd HH:mm', {
@@ -1609,7 +2184,7 @@ async function createEventSeries(message, rawArguments, guildId = message.guildI
     numberingSystem: 'latn',
   });
   if (!zonedStart.isValid) {
-    await replyCreateError(message, t('dateInvalid', {}, guildId), guildId);
+    await replyCreateError(message, t('dateInvalid', { exampleDateTime: formatNextFridayExample(guildId) }, guildId), guildId);
     return;
   }
   if (zonedStart.toFormat('yyyy-MM-dd HH:mm') !== normalizedDateInput) {
@@ -1634,15 +2209,26 @@ async function createEventSeries(message, rawArguments, guildId = message.guildI
     await replyCreateError(message, t('repeatInvalid', {}, guildId), guildId);
     return;
   }
+  let image;
+  try {
+    image = await resolveMessageImage(message, guildId, imageInput);
+  } catch {
+    await replyCreateError(message, t('imageInvalid', {}, guildId), guildId);
+    return;
+  }
   await publishEventSeries(message, guildId, {
     title, description, zonedStart, timeZone, maxAttendees, recurrence,
     durationMinutes, durationWasDefaulted, notifyOnStart,
+    imageUrl: image.imageUrl,
+    mediaAssetId: image.mediaAssetId,
+    imageFilename: image.imageFilename,
   });
 }
 
 async function publishEventSeries(message, guildId, {
   title, description, zonedStart, timeZone, maxAttendees, recurrence,
   durationMinutes, durationWasDefaulted = false, notifyOnStart = false,
+  imageUrl = null, mediaAssetId = null, imageFilename = null,
 }) {
   const config = configForGuild(guildId);
   if (!config.announcementChannelId) {
@@ -1677,6 +2263,9 @@ async function publishEventSeries(message, guildId, {
       recurrenceFrequency: recurrence.frequency,
       title,
       description,
+      imageUrl,
+      mediaAssetId,
+      imageFilename,
       startsAt: occurrenceStart.toUTC().toISO({ suppressMilliseconds: true }),
       timeZone,
       maxAttendees,
@@ -2086,7 +2675,7 @@ async function handleHostManageInput(message, rawInput) {
   if (session.step === 'time') {
     const normalizedTimeInput = normalizeLocalDateTimeInput(input);
     if (!normalizedTimeInput) {
-      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone }, event.guildId));
+      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone, exampleDateTime: formatNextFridayExample(event.guildId) }, event.guildId));
       return;
     }
     const newLocal = DateTime.fromFormat(normalizedTimeInput, 'yyyy-MM-dd HH:mm', {
@@ -2096,7 +2685,7 @@ async function handleHostManageInput(message, rawInput) {
       numberingSystem: 'latn',
     });
     if (!newLocal.isValid || newLocal.toFormat('yyyy-MM-dd HH:mm') !== normalizedTimeInput) {
-      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone }, event.guildId));
+      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone, exampleDateTime: formatNextFridayExample(event.guildId) }, event.guildId));
       return;
     }
     if (newLocal.toMillis() <= Date.now() + 60_000) {
@@ -2261,13 +2850,26 @@ async function deliverMemberNotice(event, notice) {
   }
 }
 
+function eventNotificationContext(event) {
+  const guild = getCollectionItem(client.guilds, event.guildId)
+    ?? getCollectionItem(client.guilds?.cache, event.guildId);
+  return {
+    community: guild?.name ?? event.guildName ?? event.guildId ?? 'Community',
+    channel: event.channelId ? '<#' + event.channelId + '>' : (event.guildId ?? ''),
+  };
+}
+
 async function queueEventStartNotice(event) {
   if (!shouldQueueEventStartNotice(event)) return false;
 
   const createdAt = DateTime.utc().toISO({ suppressMilliseconds: true });
   const recipients = getEventStartNoticeRecipients(event);
   const notice = createNoticeJob(
-    t('eventStartNotice', { title: event.title, when: timestampTag(event, 'F') }, event.guildId),
+    t('eventStartNotice', {
+      title: event.title,
+      when: timestampTag(event, 'F'),
+      ...eventNotificationContext(event),
+    }, event.guildId),
     recipients,
     createdAt,
   );
@@ -2311,10 +2913,14 @@ async function publishEventPost(event) {
     const channel = await client.channels.fetch(event.channelId);
     if (!channel?.isGuild?.() || !channel?.isTextBased?.()) return false;
 
+    const imageAsset = event.mediaAssetId ? getMediaAsset(event.mediaAssetId) : null;
+    if (event.mediaAssetId && !imageAsset) throw new Error('The saved event image asset is missing.');
+    const files = imageAsset ? [{ name: imageAsset.filename, data: imageAsset.data }] : [];
     let post;
     try {
       post = await channel.send({
         embeds: [renderEventCard(event)],
+        ...(files.length ? { files } : {}),
         allowedMentions: { parse: [] },
       });
     } catch (error) {
@@ -2322,6 +2928,7 @@ async function publishEventPost(event) {
       logConsoleStyle('warn', `Embed permission is missing for channel ${event.channelId}; publishing a text fallback for event ${event.id}.`);
       post = await channel.send({
         content: renderEventCardText(event),
+        ...(files.length ? { files } : {}),
         allowedMentions: { parse: [] },
       });
     }
@@ -2523,6 +3130,7 @@ async function runSchedulerSafely() {
     }
     await advanceEvents();
     await checkReminders();
+    await checkRecurringMessages();
     await retryPendingMemberNotices();
     await retryPendingHostOccurrenceNotices();
   } catch (error) {
@@ -2598,6 +3206,76 @@ async function ensureUpcomingAnnouncement(seriesId) {
   }
 }
 
+
+async function checkRecurringMessages() {
+  const now = DateTime.utc();
+  for (const schedule of allScheduledMessages()) {
+    if (schedule.enabled === false) continue;
+    const dueAt = DateTime.fromISO(schedule.nextRunAt, { zone: 'utc' });
+    if (!dueAt.isValid || dueAt > now) continue;
+
+    try {
+      const channel = await client.channels.fetch(schedule.channelId);
+      if (!channel?.isTextBased?.()) throw new Error('The saved recurring-message channel is unavailable.');
+
+      const followingRun = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, now.toMillis(), schedule.timeZone ?? 'UTC');
+      const imageAsset = schedule.mediaAssetId ? getMediaAsset(schedule.mediaAssetId) : null;
+      if (schedule.mediaAssetId && !imageAsset) throw new Error('The saved recurring-message image asset is missing.');
+      const embed = buildRecurringMessageEmbed({
+        ...schedule,
+        title: schedule.title ?? schedule.content ?? 'Announcement',
+        description: schedule.description ?? '',
+        channelMention: '<#' + schedule.channelId + '>',
+      }, {
+        intervalLabel: t('repeatCardEvery', {}, schedule.guildId),
+        intervalValue: formatDuration(schedule.intervalMinutes, schedule.guildId),
+        nextLabel: t('repeatCardNext', {}, schedule.guildId),
+        nextWhen: timestampTag({ startsAt: followingRun }, 'F') + ' · ' + timestampTag({ startsAt: followingRun }, 'R'),
+        timeZoneLabel: t('repeatCardLocalTime', {}, schedule.guildId),
+        channelLabel: t('repeatCardChannel', {}, schedule.guildId),
+        footer: t('repeatCardFooter', { id: schedule.id }, schedule.guildId),
+      });
+      if (schedule.imageUrl) embed.image = { url: schedule.imageUrl };
+      else if (imageAsset) embed.image = { url: 'attachment://' + imageAsset.filename };
+      const payload = {
+        embeds: [embed],
+        ...(imageAsset ? { files: [{ name: imageAsset.filename, data: imageAsset.data }] } : {}),
+        allowedMentions: { parse: [] },
+        nonce: (schedule.id + '-' + dueAt.toMillis()).slice(0, 32),
+      };
+
+      try {
+        await channel.send(payload);
+      } catch (error) {
+        if (!payload.embeds || !isEmbedPermissionError(error)) throw error;
+        const fallback = {
+          content: '**' + (schedule.title ?? schedule.content ?? 'Announcement') + '**'
+            + (schedule.description ? '\n' + schedule.description : '')
+            + '\n' + formatDuration(schedule.intervalMinutes, schedule.guildId)
+            + ' · ' + schedule.startTime + ' ' + schedule.timeZone,
+          ...(imageAsset ? { files: [{ name: imageAsset.filename, data: imageAsset.data }] } : {}),
+          allowedMentions: { parse: [] },
+          nonce: payload.nonce,
+        };
+        if (schedule.imageUrl) fallback.content += '\n' + schedule.imageUrl;
+        await channel.send(fallback);
+      }
+      const deliveredAt = DateTime.utc();
+      schedule.lastSentAt = deliveredAt.toISO({ suppressMilliseconds: true });
+      schedule.nextRunAt = followingRun;
+      await saveScheduledMessages([schedule]);
+      log.info('Delivered recurring community message', {
+        scheduleId: schedule.id,
+        guildId: schedule.guildId,
+        channelId: schedule.channelId,
+        nextRunAt: schedule.nextRunAt,
+      });
+    } catch (error) {
+      logConsoleStyle('error', '[Recurring message ' + schedule.id + ' delivery failed]', error?.message ?? error);
+    }
+  }
+}
+
 async function checkReminders() {
   const now = DateTime.utc();
   for (const event of allEvents()) {
@@ -2635,10 +3313,13 @@ async function checkReminders() {
         continue;
       }
 
+      const location = eventNotificationContext(event);
       const content = `${t('reminderTitle', {
         title: event.title,
         relative: t(reminder.key, {}, event.guildId),
         when: timestampTag(event, 'F'),
+        community: location.community,
+        channel: location.channel,
       }, event.guildId)}\n${timestampTag(event, 'R')}`;
       const dmFailures = [];
       for (const attendee of pending) {

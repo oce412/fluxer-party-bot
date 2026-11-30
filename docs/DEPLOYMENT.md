@@ -47,7 +47,7 @@ The GitHub Actions Docker workflow already passes `github.sha` as `BUILD_REVISIO
 
 The container entrypoint refuses startup unless `APP_ENV=production`, `FLUXER_BOT_TOKEN`, and `DATABASE_URL` are present. It runs database migrations before starting the bot. Deploy the image produced by the trusted master/tag workflow and pin the deployed image to an immutable digest where the hosting platform supports it. Feature branches are not published by the current workflow; when testing a feature branch on FluxerHost, build from the exact branch/commit or ask the host operator to update the project to that revision.
 
-Persistent event and settings data is in PostgreSQL. The local `DATA_DIR` is used for legacy JSON import/backup-related files; do not rely on the container's writable layer as durable storage.
+Persistent events, settings, recurring-announcement schedules, and uploaded image assets are stored in PostgreSQL (`party_events`, `party_guild_settings`, `party_scheduled_messages`, `party_media_assets`, and `party_user_settings`). The local `DATA_DIR` is used for legacy JSON import/backup-related files; do not rely on the container's writable layer as durable storage.
 
 ## Non-container deployment
 
@@ -80,7 +80,7 @@ The Docker health check uses `/readyz`. Keep the health port reachable by your p
 - Schedule `npm run db:backup` from a trusted host with the required PostgreSQL tools and credentials.
 - Store backups encrypted, separately from the production database, with access restricted to operators who need restore capability.
 - Define the backup retention period in the hosting/backup system; the application does not enforce it.
-- When the bot receives a permanent Fluxer community-removal event, it deletes that community's events, RSVPs, settings and member time-zone preferences from the active database. This does not erase host-managed backup snapshots or platform logs; their retention is controlled by FluxerHost.
+- When the bot receives a permanent Fluxer community-removal event, it deletes that community's events, RSVPs, recurring announcements, uploaded image assets, settings and member time-zone preferences from the active database. This does not erase host-managed backup snapshots or platform logs; their retention is controlled by FluxerHost.
 - Regularly test restoring a backup into a separate database. A backup that has not been restored in a test is not a verified recovery plan.
 - Database migrations are additive and transactional; take a verified backup before deploying a release that changes schema.
 - Keep the prior immutable application image available so the application process can be rolled back. If a migration has already run, confirm backward compatibility before rolling back the application; restore the database only using a documented recovery decision.

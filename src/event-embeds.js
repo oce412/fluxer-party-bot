@@ -18,6 +18,14 @@ function text(value, fallback = '—', maxLength = 1024) {
   return output;
 }
 
+function eventImage(event, allowUploadedAsset = true) {
+  if (allowUploadedAsset && event?.mediaAssetId && event?.imageFilename) {
+    return { image: { url: 'attachment://' + event.imageFilename } };
+  }
+  const url = String(event?.imageUrl ?? '').trim();
+  return /^https:\/\//i.test(url) ? { image: { url } } : {};
+}
+
 function attendeesOf(event) {
   return Array.isArray(event?.attendees)
     ? event.attendees.filter((attendee) => attendee && typeof attendee === 'object' && !Array.isArray(attendee))
@@ -148,11 +156,54 @@ export function buildEventAnnouncementEmbed(event, {
     author: statusAuthor(event, hostLabel),
     title: text(`🎉 ${event?.title ?? 'Untitled event'}${statusSuffix}`, '🎉 Event', 256),
     ...(description ? { description } : {}),
+    ...eventImage(event),
     color: statusColor(event?.status),
     fields,
     footer: {
       text: text(footer || `EVENT · ${event?.id ?? 'unknown'}`, 'Event', 512),
     },
+  });
+}
+
+export function buildRecurringMessageEmbed(schedule, {
+  intervalLabel = 'Every',
+  intervalValue = '4 hours',
+  nextLabel = 'Next delivery',
+  nextWhen = '—',
+  timeZoneLabel = 'Local start',
+  channelLabel = 'Channel',
+  footer = '',
+} = {}) {
+  const fields = [
+    {
+      name: text(intervalLabel, 'Every', 256),
+      value: text(intervalValue, '—', 300),
+      inline: true,
+    },
+    {
+      name: text(nextLabel, 'Next delivery', 256),
+      value: text(nextWhen, '—', 500),
+      inline: true,
+    },
+    {
+      name: text(timeZoneLabel, 'Local start', 256),
+      value: text(String(schedule?.startTime ?? '—') + ' · ' + String(schedule?.timeZone ?? 'UTC'), '—', 300),
+      inline: true,
+    },
+    {
+      name: text(channelLabel, 'Channel', 256),
+      value: text(schedule?.channelMention, '—', 300),
+      inline: true,
+    },
+  ];
+
+  return fitEmbed({
+    title: text(schedule?.title ? '📣 ' + schedule.title : '📣 Announcement', '📣 Announcement', 256),
+    ...(schedule?.description ? { description: text(schedule.description, '', 2048) } : {}),
+    ...eventImage(schedule),
+    color: EVENT_COLORS.scheduled,
+    fields,
+    footer: { text: text(footer || 'REPEATING MESSAGE · ' + (schedule?.id ?? 'unknown'), 'Repeating message', 512) },
   });
 }
 
@@ -216,6 +267,7 @@ export function buildEventDetailsEmbed(event, {
     author: statusAuthor(event, labels.host ?? 'Host'),
     title: text(`🎉 ${event?.title ?? 'Untitled event'}`, '🎉 Event', 256),
     ...(description ? { description } : {}),
+    ...eventImage(event, false),
     color: statusColor(event?.status),
     fields,
     footer: {

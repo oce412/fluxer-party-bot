@@ -9,15 +9,20 @@ const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 const dataDirectory = path.resolve(projectRoot, process.env.DATA_DIR?.trim() || 'data');
 const eventsFile = path.join(dataDirectory, 'events.json');
 const settingsFile = path.join(dataDirectory, 'settings.json');
+const scheduledMessagesFile = path.join(dataDirectory, 'scheduled-messages.json');
+const mediaAssetsFile = path.join(dataDirectory, 'media-assets.json');
 
 let events = [];
+let scheduledMessages = [];
+let mediaAssets = [];
 let guildSettings = {};
 let userSettings = {};
 let pool = null;
 let backend = 'json';
-let eventsWriteQueue = Promise.resolve();
-let settingsWriteQueue = Promise.resolve();
+const fileWriteQueues = new Map();
 let postgresEventsWriteQueue = Promise.resolve();
+let postgresScheduledMessagesWriteQueue = Promise.resolve();
+let postgresMediaAssetsWriteQueue = Promise.resolve();
 
 async function readJson(filePath, fallback) {
   try {
@@ -32,14 +37,18 @@ export async function initStore() {
   await mkdir(dataDirectory, { recursive: true });
   const legacyEvents = await readJson(eventsFile, []);
   const legacySettings = await readJson(settingsFile, {});
+  const legacyScheduledMessages = await readJson(scheduledMessagesFile, []);
+  const legacyMediaAssets = await readJson(mediaAssetsFile, []);
   if (!Array.isArray(legacyEvents)) throw new Error('data/events.json must contain a JSON array.');
   if (!legacySettings || typeof legacySettings !== 'object' || Array.isArray(legacySettings)) {
     throw new Error('data/settings.json must contain a JSON object.');
   }
+  if (!Array.isArray(legacyScheduledMessages)) throw new Error('data/scheduled-messages.json must contain a JSON array.');
+  if (!Array.isArray(legacyMediaAssets)) throw new Error('data/media-assets.json must contain a JSON array.');
 
   if (String(process.env.DATABASE_URL ?? '').trim()) {
     try {
-      await initPostgres(legacyEvents, legacySettings);
+      await initPostgres(legacyEvents, legacySettings, legacyScheduledMessages, legacyMediaAssets);
       backend = 'postgresql';
     } catch (error) {
       const failedPool = pool;
@@ -49,15 +58,39 @@ export async function initStore() {
     }
   } else {
     events = legacyEvents;
+    scheduledMessages = legacyScheduledMessages;
+    mediaAssets = legacyMediaAssets.map((asset) => ({ ...asset, data: decodeMediaAssetData(asset?.data) }));
     guildSettings = legacySettings.guilds && typeof legacySettings.guilds === 'object' ? legacySettings.guilds : {};
     userSettings = legacySettings.users && typeof legacySettings.users === 'object' ? legacySettings.users : {};
     backend = 'json';
   }
 
-  log.info('Store ready', { backend, savedEventCount: events.length, configuredServerCount: Object.keys(guildSettings).length, dataDirectory: backend === 'json' ? dataDirectory : undefined });
+  log.info('Store ready', {
+    backend,
+    savedEventCount: events.length,
+    savedScheduledMessageCount: scheduledMessages.length,
+    savedMediaAssetCount: mediaAssets.length,
+    configuredServerCount: Object.keys(guildSettings).length,
+    dataDirectory: backend === 'json' ? dataDirectory : undefined,
+  });
 }
 
-async function initPostgres(legacyEvents, legacySettings) {
+function decodeMediaAssetData(value) {
+  if (Buffer.isBuffer(value)) return Buffer.from(value);
+  if (typeof value === 'string') return Buffer.from(value, 'base64');
+  if (value && value.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data);
+  if (Array.isArray(value)) return Buffer.from(value);
+  throw new Error('Media asset data must be a base64 string or byte buffer.');
+}
+
+function serializeMediaAssets() {
+  return JSON.stringify(mediaAssets.map(({ data, ...asset }) => ({
+    ...asset,
+    data: Buffer.from(data).toString('base64'),
+  })), null, 2);
+}
+
+async function initPostgres(legacyEvents, legacySettings, legacyScheduledMessages, legacyMediaAssets) {
   const sslEnabled = ['1', 'true', 'yes'].includes(String(process.env.DATABASE_SSL ?? '').toLowerCase());
   const max = Math.max(1, Math.min(20, Number.parseInt(process.env.DATABASE_POOL_MAX ?? '5', 10) || 5));
   pool = new Pool({
@@ -79,6 +112,18 @@ async function initPostgres(legacyEvents, legacySettings) {
   if (eventCount === 0 && legacyEvents.length) {
     await persistEvents(legacyEvents);
     log.info('Imported local events into PostgreSQL', { importedEventCount: legacyEvents.length });
+  }
+
+  const mediaAssetCount = Number((await pool.query('SELECT COUNT(*)::int AS count FROM party_media_assets')).rows[0].count);
+  if (mediaAssetCount === 0 && legacyMediaAssets.length) {
+    await persistMediaAssets(legacyMediaAssets.map((asset) => ({ ...asset, data: decodeMediaAssetData(asset?.data) })));
+    log.info('Imported local media assets into PostgreSQL', { importedMediaAssetCount: legacyMediaAssets.length });
+  }
+
+  const scheduledMessageCount = Number((await pool.query('SELECT COUNT(*)::int AS count FROM party_scheduled_messages')).rows[0].count);
+  if (scheduledMessageCount === 0 && legacyScheduledMessages.length) {
+    await persistScheduledMessages(legacyScheduledMessages);
+    log.info('Imported local recurring messages into PostgreSQL', { importedScheduledMessageCount: legacyScheduledMessages.length });
   }
 
   const guildCount = Number((await pool.query('SELECT COUNT(*)::int AS count FROM party_guild_settings')).rows[0].count);
@@ -110,6 +155,18 @@ async function initPostgres(legacyEvents, legacySettings) {
   const eventRows = await pool.query('SELECT payload FROM party_events ORDER BY starts_at NULLS LAST, id');
   events = eventRows.rows.map((row) => row.payload).filter((item) => item && typeof item === 'object');
 
+  const scheduleRows = await pool.query('SELECT payload FROM party_scheduled_messages ORDER BY next_run_at, id');
+  scheduledMessages = scheduleRows.rows.map((row) => row.payload).filter((item) => item && typeof item === 'object');
+
+  const mediaRows = await pool.query('SELECT id, guild_id, filename, content_type, data FROM party_media_assets ORDER BY created_at, id');
+  mediaAssets = mediaRows.rows.map((row) => ({
+    id: row.id,
+    guildId: row.guild_id,
+    filename: row.filename,
+    contentType: row.content_type,
+    data: Buffer.from(row.data),
+  }));
+
   guildSettings = {};
   const guildRows = await pool.query('SELECT guild_id, settings FROM party_guild_settings');
   for (const row of guildRows.rows) guildSettings[row.guild_id] = row.settings ?? {};
@@ -133,6 +190,167 @@ export async function isStoreHealthy() {
 
 export function allEvents() {
   return events;
+}
+
+
+export function allScheduledMessages() {
+  return scheduledMessages;
+}
+
+export function getMediaAsset(assetId) {
+  const asset = mediaAssets.find((item) => String(item.id) === String(assetId));
+  return asset ? { ...asset, data: Buffer.from(asset.data) } : null;
+}
+
+export async function addMediaAsset(asset) {
+  if (!asset?.id || !asset?.guildId || !asset?.filename || !asset?.contentType || !asset?.data) {
+    throw new TypeError('A media asset requires id, guildId, filename, contentType and data.');
+  }
+  const record = { ...asset, data: Buffer.from(asset.data) };
+  mediaAssets.push(record);
+  try {
+    await saveMediaAssets([record]);
+  } catch (error) {
+    mediaAssets = mediaAssets.filter((item) => item.id !== record.id);
+    throw error;
+  }
+  return record.id;
+}
+
+export async function saveMediaAssets(assetsToSave = null) {
+  const targets = Array.isArray(assetsToSave) ? assetsToSave : mediaAssets;
+  if (backend === 'postgresql') {
+    const operation = postgresMediaAssetsWriteQueue.then(() => persistMediaAssets(targets));
+    postgresMediaAssetsWriteQueue = operation.catch(() => {});
+    return operation;
+  }
+  return queueAtomicWrite('mediaAssets', mediaAssetsFile, serializeMediaAssets());
+}
+
+async function persistMediaAssets(assetsToSave) {
+  if (!pool || assetsToSave.length === 0) return;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const asset of assetsToSave) {
+      await client.query(
+        'INSERT INTO party_media_assets (id, guild_id, filename, content_type, data) VALUES ($1, $2, $3, $4, $5) ' +
+        'ON CONFLICT (id) DO UPDATE SET guild_id = EXCLUDED.guild_id, filename = EXCLUDED.filename, ' +
+        'content_type = EXCLUDED.content_type, data = EXCLUDED.data',
+        [asset.id, asset.guildId, asset.filename, asset.contentType, Buffer.from(asset.data)],
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function removeMediaAsset(assetId) {
+  const id = String(assetId ?? '').trim();
+  if (!id) return false;
+  const index = mediaAssets.findIndex((asset) => String(asset.id) === id);
+  if (index < 0) return false;
+  const removed = mediaAssets.splice(index, 1)[0];
+  try {
+    if (backend === 'postgresql') {
+      const operation = postgresMediaAssetsWriteQueue.then(() => pool.query(
+        'DELETE FROM party_media_assets WHERE id = $1',
+        [id],
+      ));
+      postgresMediaAssetsWriteQueue = operation.catch(() => {});
+      await operation;
+    } else {
+      await queueAtomicWrite('mediaAssets', mediaAssetsFile, serializeMediaAssets());
+    }
+  } catch (error) {
+    mediaAssets.splice(index, 0, removed);
+    throw error;
+  }
+  return true;
+}
+
+export async function addScheduledMessage(schedule) {
+  if (!schedule?.id || !schedule?.guildId || !schedule?.channelId || !schedule?.nextRunAt) {
+    throw new TypeError('A recurring message requires id, guildId, channelId and nextRunAt.');
+  }
+  if (scheduledMessages.some((item) => item.id === schedule.id)) {
+    throw new Error('A recurring message with this ID already exists.');
+  }
+  scheduledMessages.push(schedule);
+  try {
+    await saveScheduledMessages([schedule]);
+  } catch (error) {
+    scheduledMessages = scheduledMessages.filter((item) => item.id !== schedule.id);
+    throw error;
+  }
+  return schedule;
+}
+
+export async function saveScheduledMessages(messagesToSave = null) {
+  const targets = Array.isArray(messagesToSave) ? messagesToSave : scheduledMessages;
+  if (backend === 'postgresql') {
+    const operation = postgresScheduledMessagesWriteQueue.then(() => persistScheduledMessages(targets));
+    postgresScheduledMessagesWriteQueue = operation.catch(() => {});
+    return operation;
+  }
+  return queueAtomicWrite('scheduledMessages', scheduledMessagesFile, JSON.stringify(scheduledMessages, null, 2));
+}
+
+async function persistScheduledMessages(messagesToSave) {
+  if (!pool || messagesToSave.length === 0) return;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const schedule of messagesToSave) {
+      await client.query(
+        'INSERT INTO party_scheduled_messages (id, guild_id, channel_id, next_run_at, enabled, payload, updated_at) ' +
+        'VALUES ($1, $2, $3, $4::timestamptz, $5, $6::jsonb, NOW()) ' +
+        'ON CONFLICT (id) DO UPDATE SET guild_id = EXCLUDED.guild_id, channel_id = EXCLUDED.channel_id, ' +
+        'next_run_at = EXCLUDED.next_run_at, enabled = EXCLUDED.enabled, payload = EXCLUDED.payload, updated_at = NOW()',
+        [schedule.id, schedule.guildId, schedule.channelId, schedule.nextRunAt, schedule.enabled !== false, JSON.stringify(schedule)],
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function removeScheduledMessage(scheduleId, guildId = null) {
+  const id = String(scheduleId ?? '').trim();
+  const index = scheduledMessages.findIndex((item) => item.id === id
+    && (!guildId || String(item.guildId) === String(guildId)));
+  if (index < 0) return null;
+  const removed = scheduledMessages.splice(index, 1)[0];
+  try {
+    if (backend === 'postgresql') {
+      const operation = postgresScheduledMessagesWriteQueue.then(() => pool.query(
+        'DELETE FROM party_scheduled_messages WHERE id = $1 AND ($2::text IS NULL OR guild_id = $2)',
+        [id, guildId ? String(guildId) : null],
+      ));
+      postgresScheduledMessagesWriteQueue = operation.catch(() => {});
+      await operation;
+    } else {
+      await queueAtomicWrite('scheduledMessages', scheduledMessagesFile, JSON.stringify(scheduledMessages, null, 2));
+    }
+  } catch (error) {
+    scheduledMessages.splice(index, 0, removed);
+    throw error;
+  }
+
+  if (removed.mediaAssetId
+    && !events.some((event) => event.mediaAssetId === removed.mediaAssetId)
+    && !scheduledMessages.some((item) => item.mediaAssetId === removed.mediaAssetId)) {
+    await removeMediaAsset(removed.mediaAssetId);
+  }
+  return removed;
 }
 
 export async function addEvents(newEvents) {
@@ -209,17 +427,25 @@ export async function deleteGuildData(guildId) {
   if (!id) throw new TypeError('A valid guild ID is required for data deletion.');
 
   const removedEventCount = events.filter((event) => String(event.guildId ?? event.guild_id ?? '') === id).length;
+  const removedScheduledMessageCount = scheduledMessages.filter((item) => String(item.guildId ?? '') === id).length;
+  const removedMediaAssetCount = mediaAssets.filter((item) => String(item.guildId ?? '') === id).length;
   const removedUserSettingCount = Object.keys(userSettings).filter((key) => key.startsWith(`${id}:`)).length;
 
   if (backend === 'postgresql') {
-    // Serialize deletion behind prior event writes so a queued upsert cannot
-    // recreate rows after the guild's records have been removed.
+    await Promise.all([
+      postgresEventsWriteQueue,
+      postgresScheduledMessagesWriteQueue,
+      postgresMediaAssetsWriteQueue,
+    ]);
+    // Serialize deletion behind prior writes so a queued upsert cannot recreate records.
     const operation = postgresEventsWriteQueue.then(async () => {
       if (!pool) throw new Error('PostgreSQL pool is unavailable during community data deletion.');
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
         await client.query('DELETE FROM party_events WHERE guild_id = $1', [id]);
+        await client.query('DELETE FROM party_scheduled_messages WHERE guild_id = $1', [id]);
+        await client.query('DELETE FROM party_media_assets WHERE guild_id = $1', [id]);
         await client.query('DELETE FROM party_guild_settings WHERE guild_id = $1', [id]);
         await client.query('DELETE FROM party_user_settings WHERE guild_id = $1', [id]);
         await client.query('COMMIT');
@@ -231,10 +457,14 @@ export async function deleteGuildData(guildId) {
       }
     });
     postgresEventsWriteQueue = operation.catch(() => {});
+    postgresScheduledMessagesWriteQueue = operation.catch(() => {});
+    postgresMediaAssetsWriteQueue = operation.catch(() => {});
     await operation;
   }
 
   events = events.filter((event) => String(event.guildId ?? event.guild_id ?? '') !== id);
+  scheduledMessages = scheduledMessages.filter((item) => String(item.guildId ?? '') !== id);
+  mediaAssets = mediaAssets.filter((item) => String(item.guildId ?? '') !== id);
   delete guildSettings[id];
   for (const key of Object.keys(userSettings)) {
     if (key.startsWith(`${id}:`)) delete userSettings[key];
@@ -243,12 +473,20 @@ export async function deleteGuildData(guildId) {
   if (backend === 'json') {
     await Promise.all([
       queueAtomicWrite('events', eventsFile, JSON.stringify(events, null, 2)),
+      queueAtomicWrite('scheduledMessages', scheduledMessagesFile, JSON.stringify(scheduledMessages, null, 2)),
+      queueAtomicWrite('mediaAssets', mediaAssetsFile, serializeMediaAssets()),
       queueAtomicWrite('settings', settingsFile, JSON.stringify({ guilds: guildSettings, users: userSettings }, null, 2)),
     ]);
   }
 
-  log.info('Deleted community application data', { guildId: id, removedEventCount, removedUserSettingCount });
-  return { guildId: id, removedEventCount, removedUserSettingCount };
+  log.info('Deleted community application data', {
+    guildId: id,
+    removedEventCount,
+    removedScheduledMessageCount,
+    removedMediaAssetCount,
+    removedUserSettingCount,
+  });
+  return { guildId: id, removedEventCount, removedScheduledMessageCount, removedMediaAssetCount, removedUserSettingCount };
 }
 
 export function getGuildSettings(guildId) {
@@ -323,13 +561,12 @@ export async function closeStore() {
 
 function queueAtomicWrite(kind, filePath, contents) {
   const tempPath = `${filePath}.tmp`;
-  const previous = kind === 'events' ? eventsWriteQueue : settingsWriteQueue;
+  const previous = fileWriteQueues.get(kind) ?? Promise.resolve();
   const operation = previous.then(async () => {
     await mkdir(dataDirectory, { recursive: true });
     await writeFile(tempPath, contents, 'utf8');
     await rename(tempPath, filePath);
   });
-  if (kind === 'events') eventsWriteQueue = operation.catch(() => {});
-  else settingsWriteQueue = operation.catch(() => {});
+  fileWriteQueues.set(kind, operation.catch(() => {}));
   return operation;
 }

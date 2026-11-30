@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildEventAnnouncementEmbed,
+  buildRecurringMessageEmbed,
   buildEventDetailsEmbed,
   buildUpcomingEventsEmbed,
   getEventEmbedColor,
@@ -207,4 +208,51 @@ test('all generated embed payloads stay within the aggregate Fluxer text budget'
     assert.ok(embed.fields.length <= 25);
     assert.ok(embed.fields.every((field) => field.name.length <= 256 && field.value.length <= 1024));
   }
+});
+
+
+test('event announcement embeds support hosted URLs and same-message uploaded images', () => {
+  const hosted = buildEventAnnouncementEmbed({ ...event, imageUrl: 'https://cdn.example.com/event.png' }, {
+    when: 'Dec 5, 2026',
+    duration: '2h',
+  });
+  assert.deepEqual(hosted.image, { url: 'https://cdn.example.com/event.png' });
+
+  const uploaded = buildEventAnnouncementEmbed({
+    ...event,
+    mediaAssetId: 'asset-1',
+    imageFilename: 'event-image.png',
+  }, {
+    when: 'Dec 5, 2026',
+    duration: '2h',
+  });
+  assert.deepEqual(uploaded.image, { url: 'attachment://event-image.png' });
+});
+
+
+test('builds a recurring announcement card with title, description, schedule and image', () => {
+  const embed = buildRecurringMessageEmbed({
+    id: 'RPT12345',
+    title: 'Homework help?',
+    description: 'Ask here if you need a hand with homework.',
+    startTime: '01:00',
+    timeZone: 'UTC+3',
+    channelMention: '<#123>',
+    imageUrl: 'https://cdn.example.com/homework.png',
+  }, {
+    intervalLabel: 'Every',
+    intervalValue: '4 hours',
+    nextLabel: 'Next delivery',
+    nextWhen: 'Nov 30, 2026 17:00',
+    timeZoneLabel: 'Local start',
+    channelLabel: 'Post in',
+    footer: 'Repeating message RPT12345',
+  });
+  assert.equal(embed.title, '📣 Homework help?');
+  assert.equal(embed.description, 'Ask here if you need a hand with homework.');
+  assert.deepEqual(embed.image, { url: 'https://cdn.example.com/homework.png' });
+  assert.equal(embed.color, getEventEmbedColor('scheduled'));
+  assert.ok(embed.fields.some((field) => field.value === '01:00 · UTC+3'));
+  assert.ok(embed.fields.some((field) => field.value === '<#123>'));
+  assert.equal(embed.footer.text, 'Repeating message RPT12345');
 });
