@@ -2515,10 +2515,14 @@ async function publishEventPost(event) {
     const channel = await client.channels.fetch(event.channelId);
     if (!channel?.isGuild?.() || !channel?.isTextBased?.()) return false;
 
+    const imageAsset = event.mediaAssetId ? getMediaAsset(event.mediaAssetId) : null;
+    if (event.mediaAssetId && !imageAsset) throw new Error('The saved event image asset is missing.');
+    const files = imageAsset ? [{ name: imageAsset.filename, data: imageAsset.data }] : [];
     let post;
     try {
       post = await channel.send({
         embeds: [renderEventCard(event)],
+        ...(files.length ? { files } : {}),
         allowedMentions: { parse: [] },
       });
     } catch (error) {
@@ -2526,6 +2530,7 @@ async function publishEventPost(event) {
       logConsoleStyle('warn', `Embed permission is missing for channel ${event.channelId}; publishing a text fallback for event ${event.id}.`);
       post = await channel.send({
         content: renderEventCardText(event),
+        ...(files.length ? { files } : {}),
         allowedMentions: { parse: [] },
       });
     }
