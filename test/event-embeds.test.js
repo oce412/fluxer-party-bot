@@ -208,3 +208,22 @@ test('all generated embed payloads stay within the aggregate Fluxer text budget'
     assert.ok(embed.fields.every((field) => field.name.length <= 256 && field.value.length <= 1024));
   }
 });
+
+
+test('event announcement embeds support hosted URLs and same-message uploaded images', () => {
+  const hosted = buildEventAnnouncementEmbed({ ...event, imageUrl: 'https://cdn.example.com/event.png' }, {
+    when: 'Dec 5, 2026',
+    duration: '2h',
+  });
+  assert.deepEqual(hosted.image, { url: 'https://cdn.example.com/event.png' });
+
+  const uploaded = buildEventAnnouncementEmbed({
+    ...event,
+    mediaAssetId: 'asset-1',
+    imageFilename: 'event-image.png',
+  }, {
+    when: 'Dec 5, 2026',
+    duration: '2h',
+  });
+  assert.deepEqual(uploaded.image, { url: 'attachment://event-image.png' });
+});
