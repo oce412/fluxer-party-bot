@@ -64,3 +64,16 @@ test('advances to the next future occurrence without a catch-up burst', () => {
   );
   assert.throws(() => nextRecurringRun('invalid', 120, start), TypeError);
 });
+
+
+test('24-hour repetitions keep the configured local clock time across daylight-saving changes', () => {
+  const now = Date.parse('2026-03-28T00:00:00.000Z');
+  assert.equal(
+    nextRecurringRunFromAnchor('1:00', 'Europe/Amsterdam', 1440, now),
+    '2026-03-29T00:00:00.000Z',
+  );
+  assert.equal(
+    nextRecurringRun('2026-03-28T00:00:00.000Z', 1440, Date.parse('2026-03-29T00:30:00.000Z'), 'Europe/Amsterdam'),
+    '2026-03-29T23:00:00.000Z',
+  );
+});
