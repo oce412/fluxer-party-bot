@@ -7,7 +7,8 @@ Juke helps Fluxer communities plan one-off and recurring events, publish announc
 - **Versioned PostgreSQL migrations:** additive SQL migrations run transactionally and are tracked in party_schema_migrations. A PostgreSQL advisory transaction lock serializes migration startup.
 - **Community isolation:** event lookups are scoped by community ID. DM community selection re-checks membership before actions; host management remains host-only.
 - **Privacy controls:** routine server commands reply in-channel by default. Community admins can opt into private DM controls with !event setup dm on and turn them off with !event setup dm off. The admin setup wizard runs in DMs and asks whether to enable the feature. Community data is removed from the active store after permanent bot removal.
-- **Event embeds:** announcements, event details and private event lists use localized embeds. RSVP and status changes update announcement embeds in place; a text fallback is used when Embed Links is unavailable.
+- **Event embeds:** announcements support uploaded images and HTTPS image URLs. RSVP and status changes update announcement embeds in place; a text fallback is used when Embed Links is unavailable.
+- **Recurring announcements:** administrators can create unlimited-duration messages with `!event repeat add 4h | message`, list them, and remove them. Intervals are 1–12 hours, one schedule record is updated after each send, and uploaded images are stored once and reused.
 - **Localization:** English and Russian are included. Language-change confirmations can show opt-in contributor credits from locale metadata; see lang/CONTRIBUTORS.md.
 - **Structured logs:** JSON logs redact common secret fields, token-like strings, and PostgreSQL credentials.
 - **Health endpoints:** optional /healthz and /readyz. Local checkouts discover the Git revision automatically and mark a dirty working tree; Docker builds report BUILD_REVISION supplied at image build time.
