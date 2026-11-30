@@ -9,15 +9,20 @@ const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 const dataDirectory = path.resolve(projectRoot, process.env.DATA_DIR?.trim() || 'data');
 const eventsFile = path.join(dataDirectory, 'events.json');
 const settingsFile = path.join(dataDirectory, 'settings.json');
+const scheduledMessagesFile = path.join(dataDirectory, 'scheduled-messages.json');
+const mediaAssetsFile = path.join(dataDirectory, 'media-assets.json');
 
 let events = [];
+let scheduledMessages = [];
+let mediaAssets = [];
 let guildSettings = {};
 let userSettings = {};
 let pool = null;
 let backend = 'json';
-let eventsWriteQueue = Promise.resolve();
-let settingsWriteQueue = Promise.resolve();
+const fileWriteQueues = new Map();
 let postgresEventsWriteQueue = Promise.resolve();
+let postgresScheduledMessagesWriteQueue = Promise.resolve();
+let postgresMediaAssetsWriteQueue = Promise.resolve();
 
 async function readJson(filePath, fallback) {
   try {
@@ -32,14 +37,18 @@ export async function initStore() {
   await mkdir(dataDirectory, { recursive: true });
   const legacyEvents = await readJson(eventsFile, []);
   const legacySettings = await readJson(settingsFile, {});
+  const legacyScheduledMessages = await readJson(scheduledMessagesFile, []);
+  const legacyMediaAssets = await readJson(mediaAssetsFile, []);
   if (!Array.isArray(legacyEvents)) throw new Error('data/events.json must contain a JSON array.');
   if (!legacySettings || typeof legacySettings !== 'object' || Array.isArray(legacySettings)) {
     throw new Error('data/settings.json must contain a JSON object.');
   }
+  if (!Array.isArray(legacyScheduledMessages)) throw new Error('data/scheduled-messages.json must contain a JSON array.');
+  if (!Array.isArray(legacyMediaAssets)) throw new Error('data/media-assets.json must contain a JSON array.');
 
   if (String(process.env.DATABASE_URL ?? '').trim()) {
     try {
-      await initPostgres(legacyEvents, legacySettings);
+      await initPostgres(legacyEvents, legacySettings, legacyScheduledMessages, legacyMediaAssets);
       backend = 'postgresql';
     } catch (error) {
       const failedPool = pool;
@@ -49,15 +58,39 @@ export async function initStore() {
     }
   } else {
     events = legacyEvents;
+    scheduledMessages = legacyScheduledMessages;
+    mediaAssets = legacyMediaAssets.map((asset) => ({ ...asset, data: decodeMediaAssetData(asset?.data) }));
     guildSettings = legacySettings.guilds && typeof legacySettings.guilds === 'object' ? legacySettings.guilds : {};
     userSettings = legacySettings.users && typeof legacySettings.users === 'object' ? legacySettings.users : {};
     backend = 'json';
   }
 
-  log.info('Store ready', { backend, savedEventCount: events.length, configuredServerCount: Object.keys(guildSettings).length, dataDirectory: backend === 'json' ? dataDirectory : undefined });
+  log.info('Store ready', {
+    backend,
+    savedEventCount: events.length,
+    savedScheduledMessageCount: scheduledMessages.length,
+    savedMediaAssetCount: mediaAssets.length,
+    configuredServerCount: Object.keys(guildSettings).length,
+    dataDirectory: backend === 'json' ? dataDirectory : undefined,
+  });
 }
 
-async function initPostgres(legacyEvents, legacySettings) {
+function decodeMediaAssetData(value) {
+  if (Buffer.isBuffer(value)) return Buffer.from(value);
+  if (typeof value === 'string') return Buffer.from(value, 'base64');
+  if (value && value.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data);
+  if (Array.isArray(value)) return Buffer.from(value);
+  throw new Error('Media asset data must be a base64 string or byte buffer.');
+}
+
+function serializeMediaAssets() {
+  return JSON.stringify(mediaAssets.map(({ data, ...asset }) => ({
+    ...asset,
+    data: Buffer.from(data).toString('base64'),
+  })), null, 2);
+}
+
+async function initPostgres(legacyEvents, legacySettings, legacyScheduledMessages, legacyMediaAssets) {
   const sslEnabled = ['1', 'true', 'yes'].includes(String(process.env.DATABASE_SSL ?? '').toLowerCase());
   const max = Math.max(1, Math.min(20, Number.parseInt(process.env.DATABASE_POOL_MAX ?? '5', 10) || 5));
   pool = new Pool({
@@ -79,6 +112,18 @@ async function initPostgres(legacyEvents, legacySettings) {
   if (eventCount === 0 && legacyEvents.length) {
     await persistEvents(legacyEvents);
     log.info('Imported local events into PostgreSQL', { importedEventCount: legacyEvents.length });
+  }
+
+  const mediaAssetCount = Number((await pool.query('SELECT COUNT(*)::int AS count FROM party_media_assets')).rows[0].count);
+  if (mediaAssetCount === 0 && legacyMediaAssets.length) {
+    await persistMediaAssets(legacyMediaAssets.map((asset) => ({ ...asset, data: decodeMediaAssetData(asset?.data) })));
+    log.info('Imported local media assets into PostgreSQL', { importedMediaAssetCount: legacyMediaAssets.length });
+  }
+
+  const scheduledMessageCount = Number((await pool.query('SELECT COUNT(*)::int AS count FROM party_scheduled_messages')).rows[0].count);
+  if (scheduledMessageCount === 0 && legacyScheduledMessages.length) {
+    await persistScheduledMessages(legacyScheduledMessages);
+    log.info('Imported local recurring messages into PostgreSQL', { importedScheduledMessageCount: legacyScheduledMessages.length });
   }
 
   const guildCount = Number((await pool.query('SELECT COUNT(*)::int AS count FROM party_guild_settings')).rows[0].count);
@@ -109,6 +154,18 @@ async function initPostgres(legacyEvents, legacySettings) {
 
   const eventRows = await pool.query('SELECT payload FROM party_events ORDER BY starts_at NULLS LAST, id');
   events = eventRows.rows.map((row) => row.payload).filter((item) => item && typeof item === 'object');
+
+  const scheduleRows = await pool.query('SELECT payload FROM party_scheduled_messages ORDER BY next_run_at, id');
+  scheduledMessages = scheduleRows.rows.map((row) => row.payload).filter((item) => item && typeof item === 'object');
+
+  const mediaRows = await pool.query('SELECT id, guild_id, filename, content_type, data FROM party_media_assets ORDER BY created_at, id');
+  mediaAssets = mediaRows.rows.map((row) => ({
+    id: row.id,
+    guildId: row.guild_id,
+    filename: row.filename,
+    contentType: row.content_type,
+    data: Buffer.from(row.data),
+  }));
 
   guildSettings = {};
   const guildRows = await pool.query('SELECT guild_id, settings FROM party_guild_settings');
