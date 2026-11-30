@@ -38,9 +38,9 @@ function mockPool() {
 test('migrations run in order once and are re-entrant', async () => {
   const pool = mockPool();
   const count = await applyMigrations(pool);
-  assert.equal(count, 2);
-  assert.deepEqual([...pool.applied.keys()], ['001', '002']);
-  assert.equal(pool.sqlRuns.length, 2);
+  assert.equal(count, 3);
+  assert.deepEqual([...pool.applied.keys()], ['001', '002', '003']);
+  assert.equal(pool.sqlRuns.length, 3);
   await applyMigrations(pool);
   assert.equal(pool.sqlRuns.length, 2);
 });
