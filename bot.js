@@ -2667,7 +2667,7 @@ async function handleHostManageInput(message, rawInput) {
   if (session.step === 'time') {
     const normalizedTimeInput = normalizeLocalDateTimeInput(input);
     if (!normalizedTimeInput) {
-      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone }, event.guildId));
+      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone, exampleDateTime: formatNextFridayExample(event.guildId) }, event.guildId));
       return;
     }
     const newLocal = DateTime.fromFormat(normalizedTimeInput, 'yyyy-MM-dd HH:mm', {
@@ -2677,7 +2677,7 @@ async function handleHostManageInput(message, rawInput) {
       numberingSystem: 'latn',
     });
     if (!newLocal.isValid || newLocal.toFormat('yyyy-MM-dd HH:mm') !== normalizedTimeInput) {
-      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone }, event.guildId));
+      await message.author.send(t('hostManageInvalidTime', { zone: event.timeZone, exampleDateTime: formatNextFridayExample(event.guildId) }, event.guildId));
       return;
     }
     if (newLocal.toMillis() <= Date.now() + 60_000) {
