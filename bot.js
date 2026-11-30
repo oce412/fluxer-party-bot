@@ -1534,8 +1534,6 @@ async function startRecurringMessageWizard(message, guildId) {
     return;
   }
 
-  const previousEventSession = eventCreateSessions.get(message.author.id);
-  if (previousEventSession?.values?.imageAssetId) await removeMediaAsset(previousEventSession.values.imageAssetId).catch(() => {});
   eventCreateSessions.delete(message.author.id);
   setupSessions.delete(message.author.id);
   hostManageSessions.delete(message.author.id);
