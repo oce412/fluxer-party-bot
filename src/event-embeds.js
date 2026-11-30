@@ -18,6 +18,14 @@ function text(value, fallback = '—', maxLength = 1024) {
   return output;
 }
 
+function eventImage(event, allowUploadedAsset = true) {
+  if (allowUploadedAsset && event?.mediaAssetId && event?.imageFilename) {
+    return { image: { url: 'attachment://' + event.imageFilename } };
+  }
+  const url = String(event?.imageUrl ?? '').trim();
+  return /^https:\/\//i.test(url) ? { image: { url } } : {};
+}
+
 function attendeesOf(event) {
   return Array.isArray(event?.attendees)
     ? event.attendees.filter((attendee) => attendee && typeof attendee === 'object' && !Array.isArray(attendee))
@@ -148,6 +156,7 @@ export function buildEventAnnouncementEmbed(event, {
     author: statusAuthor(event, hostLabel),
     title: text(`🎉 ${event?.title ?? 'Untitled event'}${statusSuffix}`, '🎉 Event', 256),
     ...(description ? { description } : {}),
+    ...eventImage(event),
     color: statusColor(event?.status),
     fields,
     footer: {
@@ -216,6 +225,7 @@ export function buildEventDetailsEmbed(event, {
     author: statusAuthor(event, labels.host ?? 'Host'),
     title: text(`🎉 ${event?.title ?? 'Untitled event'}`, '🎉 Event', 256),
     ...(description ? { description } : {}),
+    ...eventImage(event, false),
     color: statusColor(event?.status),
     fields,
     footer: {
