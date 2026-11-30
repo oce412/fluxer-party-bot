@@ -2842,13 +2842,26 @@ async function deliverMemberNotice(event, notice) {
   }
 }
 
+function eventNotificationContext(event) {
+  const guild = getCollectionItem(client.guilds, event.guildId)
+    ?? getCollectionItem(client.guilds?.cache, event.guildId);
+  return {
+    community: guild?.name ?? event.guildName ?? event.guildId ?? 'Community',
+    channel: event.channelId ? '<#' + event.channelId + '>' : (event.guildId ?? ''),
+  };
+}
+
 async function queueEventStartNotice(event) {
   if (!shouldQueueEventStartNotice(event)) return false;
 
   const createdAt = DateTime.utc().toISO({ suppressMilliseconds: true });
   const recipients = getEventStartNoticeRecipients(event);
   const notice = createNoticeJob(
-    t('eventStartNotice', { title: event.title, when: timestampTag(event, 'F') }, event.guildId),
+    t('eventStartNotice', {
+      title: event.title,
+      when: timestampTag(event, 'F'),
+      ...eventNotificationContext(event),
+    }, event.guildId),
     recipients,
     createdAt,
   );
@@ -3197,32 +3210,51 @@ async function checkRecurringMessages() {
       const channel = await client.channels.fetch(schedule.channelId);
       if (!channel?.isTextBased?.()) throw new Error('The saved recurring-message channel is unavailable.');
 
+      const followingRun = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, now.toMillis());
+      const imageAsset = schedule.mediaAssetId ? getMediaAsset(schedule.mediaAssetId) : null;
+      if (schedule.mediaAssetId && !imageAsset) throw new Error('The saved recurring-message image asset is missing.');
+      const embed = buildRecurringMessageEmbed({
+        ...schedule,
+        title: schedule.title ?? schedule.content ?? 'Announcement',
+        description: schedule.description ?? '',
+        channelMention: '<#' + schedule.channelId + '>',
+      }, {
+        intervalLabel: t('repeatCardEvery', {}, schedule.guildId),
+        intervalValue: formatDuration(schedule.intervalMinutes, schedule.guildId),
+        nextLabel: t('repeatCardNext', {}, schedule.guildId),
+        nextWhen: timestampTag({ startsAt: followingRun }, 'F') + ' · ' + timestampTag({ startsAt: followingRun }, 'R'),
+        timeZoneLabel: t('repeatCardLocalTime', {}, schedule.guildId),
+        channelLabel: t('repeatCardChannel', {}, schedule.guildId),
+        footer: t('repeatCardFooter', { id: schedule.id }, schedule.guildId),
+      });
+      if (schedule.imageUrl) embed.image = { url: schedule.imageUrl };
+      else if (imageAsset) embed.image = { url: 'attachment://' + imageAsset.filename };
       const payload = {
-        ...(schedule.content ? { content: schedule.content } : {}),
+        embeds: [embed],
+        ...(imageAsset ? { files: [{ name: imageAsset.filename, data: imageAsset.data }] } : {}),
         allowedMentions: { parse: [] },
         nonce: (schedule.id + '-' + dueAt.toMillis()).slice(0, 32),
       };
-      if (schedule.imageUrl) {
-        payload.embeds = [{ image: { url: schedule.imageUrl } }];
-      } else if (schedule.mediaAssetId) {
-        const asset = getMediaAsset(schedule.mediaAssetId);
-        if (!asset) throw new Error('The saved recurring-message image asset is missing.');
-        payload.files = [{ name: asset.filename, data: asset.data }];
-        payload.embeds = [{ image: { url: 'attachment://' + asset.filename } }];
-      }
 
       try {
         await channel.send(payload);
       } catch (error) {
         if (!payload.embeds || !isEmbedPermissionError(error)) throw error;
-        const fallback = { ...payload };
-        delete fallback.embeds;
-        if (!fallback.content && schedule.imageUrl) fallback.content = schedule.imageUrl;
+        const fallback = {
+          content: '**' + (schedule.title ?? schedule.content ?? 'Announcement') + '**'
+            + (schedule.description ? '\n' + schedule.description : '')
+            + '\n' + formatDuration(schedule.intervalMinutes, schedule.guildId)
+            + ' · ' + schedule.startTime + ' ' + schedule.timeZone,
+          ...(imageAsset ? { files: [{ name: imageAsset.filename, data: imageAsset.data }] } : {}),
+          allowedMentions: { parse: [] },
+          nonce: payload.nonce,
+        };
+        if (schedule.imageUrl) fallback.content += '\n' + schedule.imageUrl;
         await channel.send(fallback);
       }
       const deliveredAt = DateTime.utc();
       schedule.lastSentAt = deliveredAt.toISO({ suppressMilliseconds: true });
-      schedule.nextRunAt = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, deliveredAt.toMillis());
+      schedule.nextRunAt = followingRun;
       await saveScheduledMessages([schedule]);
       log.info('Delivered recurring community message', {
         scheduleId: schedule.id,
@@ -3273,10 +3305,13 @@ async function checkReminders() {
         continue;
       }
 
+      const location = eventNotificationContext(event);
       const content = `${t('reminderTitle', {
         title: event.title,
         relative: t(reminder.key, {}, event.guildId),
         when: timestampTag(event, 'F'),
+        community: location.community,
+        channel: location.channel,
       }, event.guildId)}\n${timestampTag(event, 'R')}`;
       const dmFailures = [];
       for (const attendee of pending) {
