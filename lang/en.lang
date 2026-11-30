@@ -191,7 +191,6 @@ repeatNoSchedules=There are no repeating messages configured for this community.
 repeatRemoved=✅ Repeating message `{id}` removed.
 repeatNotFound=I couldn't find that repeating message in this community.
 repeatIntervalInvalid=Choose an interval from 5m to 24h (for example `5m`, `90m`, `4h`, or `24h`).
-repeatContentInvalid=Message text must be 1–1,800 characters unless you attach an image.
 repeatLimitReached=This community already has 10 repeating messages. Remove one before adding another.
 repeatChannelInvalid=Run this command in a regular text channel in this community.
 
@@ -212,3 +211,4 @@ repeatCardNext=Next delivery
 repeatCardLocalTime=Local start
 repeatCardChannel=Post in
 repeatCardFooter=Repeating announcement · {id}
+
