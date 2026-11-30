@@ -427,17 +427,25 @@ export async function deleteGuildData(guildId) {
   if (!id) throw new TypeError('A valid guild ID is required for data deletion.');
 
   const removedEventCount = events.filter((event) => String(event.guildId ?? event.guild_id ?? '') === id).length;
+  const removedScheduledMessageCount = scheduledMessages.filter((item) => String(item.guildId ?? '') === id).length;
+  const removedMediaAssetCount = mediaAssets.filter((item) => String(item.guildId ?? '') === id).length;
   const removedUserSettingCount = Object.keys(userSettings).filter((key) => key.startsWith(`${id}:`)).length;
 
   if (backend === 'postgresql') {
-    // Serialize deletion behind prior event writes so a queued upsert cannot
-    // recreate rows after the guild's records have been removed.
+    await Promise.all([
+      postgresEventsWriteQueue,
+      postgresScheduledMessagesWriteQueue,
+      postgresMediaAssetsWriteQueue,
+    ]);
+    // Serialize deletion behind prior writes so a queued upsert cannot recreate records.
     const operation = postgresEventsWriteQueue.then(async () => {
       if (!pool) throw new Error('PostgreSQL pool is unavailable during community data deletion.');
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
         await client.query('DELETE FROM party_events WHERE guild_id = $1', [id]);
+        await client.query('DELETE FROM party_scheduled_messages WHERE guild_id = $1', [id]);
+        await client.query('DELETE FROM party_media_assets WHERE guild_id = $1', [id]);
         await client.query('DELETE FROM party_guild_settings WHERE guild_id = $1', [id]);
         await client.query('DELETE FROM party_user_settings WHERE guild_id = $1', [id]);
         await client.query('COMMIT');
@@ -453,6 +461,8 @@ export async function deleteGuildData(guildId) {
   }
 
   events = events.filter((event) => String(event.guildId ?? event.guild_id ?? '') !== id);
+  scheduledMessages = scheduledMessages.filter((item) => String(item.guildId ?? '') !== id);
+  mediaAssets = mediaAssets.filter((item) => String(item.guildId ?? '') !== id);
   delete guildSettings[id];
   for (const key of Object.keys(userSettings)) {
     if (key.startsWith(`${id}:`)) delete userSettings[key];
@@ -461,12 +471,20 @@ export async function deleteGuildData(guildId) {
   if (backend === 'json') {
     await Promise.all([
       queueAtomicWrite('events', eventsFile, JSON.stringify(events, null, 2)),
+      queueAtomicWrite('scheduledMessages', scheduledMessagesFile, JSON.stringify(scheduledMessages, null, 2)),
+      queueAtomicWrite('mediaAssets', mediaAssetsFile, serializeMediaAssets()),
       queueAtomicWrite('settings', settingsFile, JSON.stringify({ guilds: guildSettings, users: userSettings }, null, 2)),
     ]);
   }
 
-  log.info('Deleted community application data', { guildId: id, removedEventCount, removedUserSettingCount });
-  return { guildId: id, removedEventCount, removedUserSettingCount };
+  log.info('Deleted community application data', {
+    guildId: id,
+    removedEventCount,
+    removedScheduledMessageCount,
+    removedMediaAssetCount,
+    removedUserSettingCount,
+  });
+  return { guildId: id, removedEventCount, removedScheduledMessageCount, removedMediaAssetCount, removedUserSettingCount };
 }
 
 export function getGuildSettings(guildId) {
@@ -541,13 +559,12 @@ export async function closeStore() {
 
 function queueAtomicWrite(kind, filePath, contents) {
   const tempPath = `${filePath}.tmp`;
-  const previous = kind === 'events' ? eventsWriteQueue : settingsWriteQueue;
+  const previous = fileWriteQueues.get(kind) ?? Promise.resolve();
   const operation = previous.then(async () => {
     await mkdir(dataDirectory, { recursive: true });
     await writeFile(tempPath, contents, 'utf8');
     await rename(tempPath, filePath);
   });
-  if (kind === 'events') eventsWriteQueue = operation.catch(() => {});
-  else settingsWriteQueue = operation.catch(() => {});
+  fileWriteQueues.set(kind, operation.catch(() => {}));
   return operation;
 }
