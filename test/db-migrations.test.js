@@ -42,5 +42,5 @@ test('migrations run in order once and are re-entrant', async () => {
   assert.deepEqual([...pool.applied.keys()], ['001', '002', '003']);
   assert.equal(pool.sqlRuns.length, 3);
   await applyMigrations(pool);
-  assert.equal(pool.sqlRuns.length, 2);
+  assert.equal(pool.sqlRuns.length, 3);
 });
