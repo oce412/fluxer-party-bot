@@ -1237,6 +1237,158 @@ async function isServerAdmin(message) {
   }
 }
 
+
+async function resolveMessageImage(message, guildId, rawInput = '') {
+  const input = String(rawInput ?? '').trim();
+  if (input) {
+    const hostedUrl = normalizeHostedImageUrl(input);
+    if (hostedUrl) return { imageUrl: hostedUrl, mediaAssetId: null, imageFilename: null };
+  }
+
+  const attachment = findImageAttachment(message);
+  if (attachment) {
+    const downloaded = await downloadImageAttachment(attachment);
+    const mediaAssetId = randomUUID().replaceAll('-', '');
+    const extension = downloaded.filename.split('.').pop();
+    const imageFilename = 'image-' + mediaAssetId.slice(0, 12) + '.' + extension;
+    await addMediaAsset({
+      id: mediaAssetId,
+      guildId,
+      filename: imageFilename,
+      contentType: downloaded.contentType,
+      data: downloaded.data,
+    });
+    return { imageUrl: null, mediaAssetId, imageFilename };
+  }
+
+  if (input) throw new TypeError('Provide a direct HTTPS image URL or attach a supported image file.');
+  return { imageUrl: null, mediaAssetId: null, imageFilename: null };
+}
+
+async function recurringMessageCommand(message, rawArguments, guildId) {
+  if (!guildId || !(await isServerAdmin(message))) {
+    await privateResponse(message, t('adminOnly', {}, guildId));
+    return;
+  }
+
+  const fields = String(rawArguments ?? '').split('|').map((field) => field.trim());
+  const header = fields[0].split(/\s+/).filter(Boolean);
+  const action = (header[0] ?? 'help').toLowerCase();
+
+  if (action === 'help') {
+    await privateResponse(message, t('repeatUsage', {}, guildId));
+    return;
+  }
+
+  if (action === 'list') {
+    if (header.length !== 1 || fields.length !== 1) {
+      await privateResponse(message, t('repeatUsage', {}, guildId));
+      return;
+    }
+    const schedules = allScheduledMessages().filter((item) => String(item.guildId) === String(guildId));
+    if (!schedules.length) {
+      await privateResponse(message, t('repeatNoSchedules', {}, guildId));
+      return;
+    }
+    const lines = schedules
+      .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))
+      .map((item) => t('repeatListItem', {
+        id: item.id,
+        interval: formatDuration(item.intervalMinutes, guildId),
+        next: timestampTag({ startsAt: item.nextRunAt }, 'F'),
+        channel: '<#' + item.channelId + '>',
+      }, guildId));
+    await privateResponse(message, t('repeatListHeader', {}, guildId) + '\n' + lines.join('\n'));
+    return;
+  }
+
+  if (action === 'remove') {
+    if (header.length !== 2 || fields.length !== 1) {
+      await privateResponse(message, t('repeatUsage', {}, guildId));
+      return;
+    }
+    const removed = await removeScheduledMessage(header[1], guildId);
+    await privateResponse(message, removed
+      ? t('repeatRemoved', { id: removed.id }, guildId)
+      : t('repeatNotFound', {}, guildId));
+    return;
+  }
+
+  if (action !== 'add' || header.length !== 2 || fields.length < 2 || fields.length > 3) {
+    await privateResponse(message, t('repeatUsage', {}, guildId));
+    return;
+  }
+
+  const intervalMinutes = parseRecurringInterval(header[1]);
+  if (!intervalMinutes) {
+    await privateResponse(message, t('repeatIntervalInvalid', {}, guildId));
+    return;
+  }
+  const content = fields[1];
+  if (content.length > 1800) {
+    await privateResponse(message, t('repeatContentInvalid', {}, guildId));
+    return;
+  }
+
+  const existing = allScheduledMessages().filter((item) => String(item.guildId) === String(guildId));
+  if (existing.length >= 10) {
+    await privateResponse(message, t('repeatLimitReached', {}, guildId));
+    return;
+  }
+
+  let channel;
+  try {
+    channel = await client.channels.fetch(message.channelId ?? message.channel?.id);
+  } catch (error) {
+    logConsoleStyle('warn', '[Recurring message channel lookup failed]', error?.message ?? error);
+  }
+  if (!channel?.isGuild?.() || !channel?.isTextBased?.()
+    || (typeof channel.isThread === 'function' && channel.isThread())) {
+    await privateResponse(message, t('repeatChannelInvalid', {}, guildId));
+    return;
+  }
+
+  let image;
+  try {
+    image = await resolveMessageImage(message, guildId, fields[2] ?? '');
+  } catch {
+    await privateResponse(message, t('imageInvalid', {}, guildId));
+    return;
+  }
+  if (!content && !image.imageUrl && !image.mediaAssetId) {
+    await privateResponse(message, t('repeatContentInvalid', {}, guildId));
+    return;
+  }
+
+  let id;
+  do {
+    id = randomUUID().replaceAll('-', '').slice(0, 8).toUpperCase();
+  } while (allScheduledMessages().some((item) => item.id === id) || allEvents().some((item) => item.id === id));
+
+  const nextRunAt = DateTime.utc().plus({ minutes: intervalMinutes }).toISO({ suppressMilliseconds: true });
+  const schedule = {
+    id,
+    guildId,
+    channelId: channel.id,
+    content,
+    intervalMinutes,
+    nextRunAt,
+    enabled: true,
+    imageUrl: image.imageUrl,
+    mediaAssetId: image.mediaAssetId,
+    imageFilename: image.imageFilename,
+    createdAt: DateTime.utc().toISO({ suppressMilliseconds: true }),
+    createdBy: message.author.id,
+    lastSentAt: null,
+  };
+  await addScheduledMessage(schedule);
+  await privateResponse(message, t('repeatAdded', {
+    id,
+    interval: formatDuration(intervalMinutes, guildId),
+    next: timestampTag({ startsAt: nextRunAt }, 'F'),
+  }, guildId));
+}
+
 async function myZoneCommand(message, rawZone, guildId = message.guildId) {
   const input = rawZone.trim();
   const current = getUserTimeZone(guildId, message.author.id);
@@ -2648,6 +2800,49 @@ async function ensureUpcomingAnnouncement(seriesId) {
     }
     const published = await publishEventPost(next);
     if (published && next.hostPublishNoticePending) await notifyHostOccurrencePublished(next);
+  }
+}
+
+
+async function checkRecurringMessages() {
+  const now = DateTime.utc();
+  for (const schedule of allScheduledMessages()) {
+    if (schedule.enabled === false) continue;
+    const dueAt = DateTime.fromISO(schedule.nextRunAt, { zone: 'utc' });
+    if (!dueAt.isValid || dueAt > now) continue;
+
+    try {
+      const channel = await client.channels.fetch(schedule.channelId);
+      if (!channel?.isTextBased?.()) throw new Error('The saved recurring-message channel is unavailable.');
+
+      const payload = {
+        ...(schedule.content ? { content: schedule.content } : {}),
+        allowedMentions: { parse: [] },
+        nonce: (schedule.id + '-' + dueAt.toMillis()).slice(0, 32),
+      };
+      if (schedule.imageUrl) {
+        payload.embeds = [{ image: { url: schedule.imageUrl } }];
+      } else if (schedule.mediaAssetId) {
+        const asset = getMediaAsset(schedule.mediaAssetId);
+        if (!asset) throw new Error('The saved recurring-message image asset is missing.');
+        payload.files = [{ name: asset.filename, data: asset.data }];
+        payload.embeds = [{ image: { url: 'attachment://' + asset.filename } }];
+      }
+
+      await channel.send(payload);
+      const deliveredAt = DateTime.utc();
+      schedule.lastSentAt = deliveredAt.toISO({ suppressMilliseconds: true });
+      schedule.nextRunAt = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, deliveredAt.toMillis());
+      await saveScheduledMessages([schedule]);
+      log.info('Delivered recurring community message', {
+        scheduleId: schedule.id,
+        guildId: schedule.guildId,
+        channelId: schedule.channelId,
+        nextRunAt: schedule.nextRunAt,
+      });
+    } catch (error) {
+      logConsoleStyle('error', '[Recurring message ' + schedule.id + ' delivery failed]', error?.message ?? error);
+    }
   }
 }
 
