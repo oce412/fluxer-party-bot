@@ -192,6 +192,167 @@ export function allEvents() {
   return events;
 }
 
+
+export function allScheduledMessages() {
+  return scheduledMessages;
+}
+
+export function getMediaAsset(assetId) {
+  const asset = mediaAssets.find((item) => String(item.id) === String(assetId));
+  return asset ? { ...asset, data: Buffer.from(asset.data) } : null;
+}
+
+export async function addMediaAsset(asset) {
+  if (!asset?.id || !asset?.guildId || !asset?.filename || !asset?.contentType || !asset?.data) {
+    throw new TypeError('A media asset requires id, guildId, filename, contentType and data.');
+  }
+  const record = { ...asset, data: Buffer.from(asset.data) };
+  mediaAssets.push(record);
+  try {
+    await saveMediaAssets([record]);
+  } catch (error) {
+    mediaAssets = mediaAssets.filter((item) => item.id !== record.id);
+    throw error;
+  }
+  return record.id;
+}
+
+export async function saveMediaAssets(assetsToSave = null) {
+  const targets = Array.isArray(assetsToSave) ? assetsToSave : mediaAssets;
+  if (backend === 'postgresql') {
+    const operation = postgresMediaAssetsWriteQueue.then(() => persistMediaAssets(targets));
+    postgresMediaAssetsWriteQueue = operation.catch(() => {});
+    return operation;
+  }
+  return queueAtomicWrite('mediaAssets', mediaAssetsFile, serializeMediaAssets());
+}
+
+async function persistMediaAssets(assetsToSave) {
+  if (!pool || assetsToSave.length === 0) return;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const asset of assetsToSave) {
+      await client.query(
+        'INSERT INTO party_media_assets (id, guild_id, filename, content_type, data) VALUES ($1, $2, $3, $4, $5) ' +
+        'ON CONFLICT (id) DO UPDATE SET guild_id = EXCLUDED.guild_id, filename = EXCLUDED.filename, ' +
+        'content_type = EXCLUDED.content_type, data = EXCLUDED.data',
+        [asset.id, asset.guildId, asset.filename, asset.contentType, Buffer.from(asset.data)],
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function removeMediaAsset(assetId) {
+  const id = String(assetId ?? '').trim();
+  if (!id) return false;
+  const index = mediaAssets.findIndex((asset) => String(asset.id) === id);
+  if (index < 0) return false;
+  const removed = mediaAssets.splice(index, 1)[0];
+  try {
+    if (backend === 'postgresql') {
+      const operation = postgresMediaAssetsWriteQueue.then(() => pool.query(
+        'DELETE FROM party_media_assets WHERE id = $1',
+        [id],
+      ));
+      postgresMediaAssetsWriteQueue = operation.catch(() => {});
+      await operation;
+    } else {
+      await queueAtomicWrite('mediaAssets', mediaAssetsFile, serializeMediaAssets());
+    }
+  } catch (error) {
+    mediaAssets.splice(index, 0, removed);
+    throw error;
+  }
+  return true;
+}
+
+export async function addScheduledMessage(schedule) {
+  if (!schedule?.id || !schedule?.guildId || !schedule?.channelId || !schedule?.nextRunAt) {
+    throw new TypeError('A recurring message requires id, guildId, channelId and nextRunAt.');
+  }
+  if (scheduledMessages.some((item) => item.id === schedule.id)) {
+    throw new Error('A recurring message with this ID already exists.');
+  }
+  scheduledMessages.push(schedule);
+  try {
+    await saveScheduledMessages([schedule]);
+  } catch (error) {
+    scheduledMessages = scheduledMessages.filter((item) => item.id !== schedule.id);
+    throw error;
+  }
+  return schedule;
+}
+
+export async function saveScheduledMessages(messagesToSave = null) {
+  const targets = Array.isArray(messagesToSave) ? messagesToSave : scheduledMessages;
+  if (backend === 'postgresql') {
+    const operation = postgresScheduledMessagesWriteQueue.then(() => persistScheduledMessages(targets));
+    postgresScheduledMessagesWriteQueue = operation.catch(() => {});
+    return operation;
+  }
+  return queueAtomicWrite('scheduledMessages', scheduledMessagesFile, JSON.stringify(scheduledMessages, null, 2));
+}
+
+async function persistScheduledMessages(messagesToSave) {
+  if (!pool || messagesToSave.length === 0) return;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const schedule of messagesToSave) {
+      await client.query(
+        'INSERT INTO party_scheduled_messages (id, guild_id, channel_id, next_run_at, enabled, payload, updated_at) ' +
+        'VALUES ($1, $2, $3, $4::timestamptz, $5, $6::jsonb, NOW()) ' +
+        'ON CONFLICT (id) DO UPDATE SET guild_id = EXCLUDED.guild_id, channel_id = EXCLUDED.channel_id, ' +
+        'next_run_at = EXCLUDED.next_run_at, enabled = EXCLUDED.enabled, payload = EXCLUDED.payload, updated_at = NOW()',
+        [schedule.id, schedule.guildId, schedule.channelId, schedule.nextRunAt, schedule.enabled !== false, JSON.stringify(schedule)],
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function removeScheduledMessage(scheduleId, guildId = null) {
+  const id = String(scheduleId ?? '').trim();
+  const index = scheduledMessages.findIndex((item) => item.id === id
+    && (!guildId || String(item.guildId) === String(guildId)));
+  if (index < 0) return null;
+  const removed = scheduledMessages.splice(index, 1)[0];
+  try {
+    if (backend === 'postgresql') {
+      const operation = postgresScheduledMessagesWriteQueue.then(() => pool.query(
+        'DELETE FROM party_scheduled_messages WHERE id = $1 AND ($2::text IS NULL OR guild_id = $2)',
+        [id, guildId ? String(guildId) : null],
+      ));
+      postgresScheduledMessagesWriteQueue = operation.catch(() => {});
+      await operation;
+    } else {
+      await queueAtomicWrite('scheduledMessages', scheduledMessagesFile, JSON.stringify(scheduledMessages, null, 2));
+    }
+  } catch (error) {
+    scheduledMessages.splice(index, 0, removed);
+    throw error;
+  }
+
+  if (removed.mediaAssetId
+    && !events.some((event) => event.mediaAssetId === removed.mediaAssetId)
+    && !scheduledMessages.some((item) => item.mediaAssetId === removed.mediaAssetId)) {
+    await removeMediaAsset(removed.mediaAssetId);
+  }
+  return removed;
+}
+
 export async function addEvents(newEvents) {
   events.push(...newEvents);
   try {
