@@ -357,6 +357,8 @@ client.on(Events.MessageCreate, async (message) => {
       if (eventCreateSessions.has(message.author.id)
         && !startsOrRestartsWizard
         && !(command === 'cancel' && !tail)) {
+        const interruptedSession = eventCreateSessions.get(message.author.id);
+        if (interruptedSession?.values?.imageAssetId) await removeMediaAsset(interruptedSession.values.imageAssetId).catch(() => {});
         eventCreateSessions.delete(message.author.id);
         clearDmGuildContext(dmGuildContexts, message.author.id);
         await message.author.send(t('createWizardCancelled', {}, null));
@@ -1451,6 +1453,8 @@ function safeConfiguredFormUrl(rawValue) {
 }
 
 async function startEventCreationWizard(message, guildId) {
+  const previousSession = eventCreateSessions.get(message.author.id);
+  if (previousSession?.values?.imageAssetId) await removeMediaAsset(previousSession.values.imageAssetId).catch(() => {});
   if (message.guildId && !configForGuild(guildId).dmControlsEnabled) {
     await privateResponse(message, t('dmControlsOptInRequired', {}, guildId));
     return;
@@ -1574,6 +1578,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 
   if (session.expiresAt <= Date.now()) {
     eventCreateSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
     clearDmGuildContext(dmGuildContexts, userId);
     await message.author.send(t('createWizardExpired', {}, session.guildId));
     return;
@@ -1581,6 +1586,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 
   if (!(await isUserMemberInGuild(session.guildId, userId))) {
     eventCreateSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
     clearDmGuildContext(dmGuildContexts, userId);
     await message.author.send(t('dmServerNotMember', { guild: session.guildId }, null));
     return;
@@ -1687,16 +1693,21 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
     }
     session.values.description = description;
   } else if (step === 'image') {
+      const previousAssetId = session.values.imageAssetId;
     if (['-', 'none', 'skip', 'пропустить', 'нет'].includes(normalized)) {
       session.values.imageUrl = null;
       session.values.imageAssetId = null;
       session.values.imageFilename = null;
+      if (previousAssetId) await removeMediaAsset(previousAssetId).catch(() => {});
     } else {
       try {
         const image = await resolveMessageImage(message, guildId, input);
         session.values.imageUrl = image.imageUrl;
         session.values.imageAssetId = image.mediaAssetId;
         session.values.imageFilename = image.imageFilename;
+        if (previousAssetId && previousAssetId !== image.mediaAssetId) {
+          await removeMediaAsset(previousAssetId).catch(() => {});
+        }
       } catch {
         await message.author.send(t('imageInvalid', {}, guildId));
         return;
