@@ -7,6 +7,8 @@ import { startHealthServer } from './src/health.js';
 import { isGatewayConnectionHealthy } from './src/gateway-health.js';
 import { log, logConsoleStyle } from './src/logger.js';
 import { DateTime } from 'luxon';
+import { parseRecurringInterval, nextRecurringRun } from './src/recurring-messages.js';
+import { downloadImageAttachment, findImageAttachment, normalizeHostedImageUrl } from './src/image-input.js';
 import { randomUUID } from 'node:crypto';
 import { availableLocales, hasLocale, localeMetadata, translate as translateText } from './src/i18n.js';
 import { getEventStartNoticeRecipients, getReminderWindow, hasActivePublishedOccurrence, shouldQueueEventStartNotice } from './src/lifecycle.js';
@@ -14,14 +16,21 @@ import { isSupportedTimeZone, normalizeFixedOffsetTimeZone, normalizeLocalDateTi
 import { compactNoticeOutbox, completeNoticeIfDelivered, createNoticeJob, markNoticeDelivered } from './src/notices.js';
 import {
   addEvents,
+  addMediaAsset,
+  addScheduledMessage,
   allEvents,
+  allScheduledMessages,
   closeStore,
   deleteGuildData,
   getGuildSettings,
+  getMediaAsset,
   getUserTimeZone,
   initStore,
   isStoreHealthy,
   saveEvents,
+  saveScheduledMessages,
+  removeScheduledMessage,
+  removeMediaAsset,
   setUserTimeZone,
   updateGuildSettings,
 } from './src/store.js';
@@ -221,7 +230,7 @@ const MAX_DM_GUILD_OPTIONS = 20;
 const DM_GUILD_LOOKUP_CONCURRENCY = 5;
 const DM_GUILD_SELECTION_SESSION_TTL_MS = DM_GUILD_CONTEXT_TTL_MS;
 const EVENT_CREATE_SESSION_TTL_MS = 30 * 60 * 1000;
-const EVENT_CREATE_STEPS = ['dateTime', 'timeZone', 'limit', 'repeat', 'duration', 'notifyOnStart', 'title', 'description', 'confirm'];
+const EVENT_CREATE_STEPS = ['dateTime', 'timeZone', 'limit', 'repeat', 'duration', 'notifyOnStart', 'title', 'description', 'image', 'confirm'];
 const SETUP_FLOW_STEPS = ['channel', 'timezone', 'language', 'duration', 'dmControls'];
 
 client.on(Events.Error, (error) => {
@@ -295,8 +304,8 @@ client.on(Events.GuildDelete, async (guild) => {
 
 client.on(Events.MessageCreate, async (message) => {
   try {
-    if (message.author?.bot || !message.content) return;
-    const text = message.content.trim();
+    if (message.author?.bot || (!message.content && collectionValues(message.attachments).length === 0)) return;
+    const text = String(message.content ?? '').trim();
 
     if (text.toLowerCase() === '!ping') {
       await safeReply(message, t('ping', {}, message.guildId));
@@ -336,6 +345,7 @@ client.on(Events.MessageCreate, async (message) => {
       ['записаться', 'rsvp'], ['статус', 'rsvp'], ['управление', 'manage'], ['меню', 'manage'],
       ['server', 'server'], ['servers', 'server'], ['community', 'server'], ['communities', 'server'],
       ['сервер', 'server'], ['сообщество', 'server'], ['сообщества', 'server'],
+      ['повтор', 'repeat'], ['повторсообщение', 'repeat'],
     ]);
     const command = aliases.get(rawCommand) ?? rawCommand;
 
@@ -421,6 +431,9 @@ client.on(Events.MessageCreate, async (message) => {
         break;
       case 'language':
         await languageSupportCommand(message, tail, message.guildId);
+        break;
+      case 'repeat':
+        await recurringMessageCommand(message, tail, message.guildId);
         break;
       default:
         await privateResponse(message, t('unknownCommand', { command: rawCommand }, message.guildId));
@@ -1323,6 +1336,9 @@ async function startEventCreationWizard(message, guildId) {
       notifyOnStart: false,
       title: '',
       description: '',
+      imageUrl: null,
+      imageAssetId: null,
+      imageFilename: null,
     },
     expiresAt: Date.now() + EVENT_CREATE_SESSION_TTL_MS,
   };
@@ -1370,6 +1386,8 @@ async function promptEventCreateWizardStep(user, session) {
     await user.send(t('createWizardAskTitle', { current: values.title || '—' }, guildId));
   } else if (step === 'description') {
     await user.send(t('createWizardAskDescription', { current: values.description || '—' }, guildId));
+  } else if (step === 'image') {
+    await user.send(t('createWizardAskImage', {}, guildId));
   } else if (step === 'confirm') {
     const zonedStart = DateTime.fromFormat(values.dateTime, 'yyyy-MM-dd HH:mm', {
       zone: values.timeZone,
@@ -1515,6 +1533,22 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
       return;
     }
     session.values.description = description;
+  } else if (step === 'image') {
+    if (['-', 'none', 'skip', 'пропустить', 'нет'].includes(normalized)) {
+      session.values.imageUrl = null;
+      session.values.imageAssetId = null;
+      session.values.imageFilename = null;
+    } else {
+      try {
+        const image = await resolveMessageImage(message, guildId, input);
+        session.values.imageUrl = image.imageUrl;
+        session.values.imageAssetId = image.mediaAssetId;
+        session.values.imageFilename = image.imageFilename;
+      } catch {
+        await message.author.send(t('imageInvalid', {}, guildId));
+        return;
+      }
+    }
   } else if (step === 'confirm') {
     if (['yes', 'y', 'да', 'confirm', 'publish', 'создать'].includes(normalized)) {
       const zonedStart = DateTime.fromFormat(session.values.dateTime, 'yyyy-MM-dd HH:mm', {
@@ -1541,6 +1575,9 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
           durationMinutes: session.values.durationMinutes,
           durationWasDefaulted: session.values.durationWasDefaulted,
           notifyOnStart: session.values.notifyOnStart,
+          imageUrl: session.values.imageUrl,
+          mediaAssetId: session.values.imageAssetId,
+          imageFilename: session.values.imageFilename,
         });
       } finally {
         clearDmGuildContext(dmGuildContexts, userId);
@@ -1565,13 +1602,14 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 async function createEventSeries(message, rawArguments, guildId = message.guildId) {
   const raw = String(rawArguments ?? '').trim().replace(/^\|/, '').trim();
   const fields = raw.split('|').map((field) => field.trim());
-  if (fields.length < 6 || fields.length > 8) {
+  if (fields.length < 6 || fields.length > 9) {
     await replyCreateError(message, t('createUsage', {}, guildId), guildId);
     return;
   }
   const [title, dateInput, rawTimeZone, maxInput, descriptionInput, repeatInput] = fields;
   let durationInput = fields[6];
   let notifyStartInput = fields[7];
+  const imageInput = fields[8] ?? '';
   if (fields.length === 7 && ['yes', 'no', 'да', 'нет', 'true', 'false', 'on', 'off'].includes(String(fields[6] ?? '').toLowerCase())) {
     notifyStartInput = fields[6];
     durationInput = '';
@@ -1634,15 +1672,26 @@ async function createEventSeries(message, rawArguments, guildId = message.guildI
     await replyCreateError(message, t('repeatInvalid', {}, guildId), guildId);
     return;
   }
+  let image;
+  try {
+    image = await resolveMessageImage(message, guildId, imageInput);
+  } catch {
+    await replyCreateError(message, t('imageInvalid', {}, guildId), guildId);
+    return;
+  }
   await publishEventSeries(message, guildId, {
     title, description, zonedStart, timeZone, maxAttendees, recurrence,
     durationMinutes, durationWasDefaulted, notifyOnStart,
+    imageUrl: image.imageUrl,
+    mediaAssetId: image.mediaAssetId,
+    imageFilename: image.imageFilename,
   });
 }
 
 async function publishEventSeries(message, guildId, {
   title, description, zonedStart, timeZone, maxAttendees, recurrence,
   durationMinutes, durationWasDefaulted = false, notifyOnStart = false,
+  imageUrl = null, mediaAssetId = null, imageFilename = null,
 }) {
   const config = configForGuild(guildId);
   if (!config.announcementChannelId) {
@@ -1677,6 +1726,9 @@ async function publishEventSeries(message, guildId, {
       recurrenceFrequency: recurrence.frequency,
       title,
       description,
+      imageUrl,
+      mediaAssetId,
+      imageFilename,
       startsAt: occurrenceStart.toUTC().toISO({ suppressMilliseconds: true }),
       timeZone,
       maxAttendees,
@@ -2523,6 +2575,7 @@ async function runSchedulerSafely() {
     }
     await advanceEvents();
     await checkReminders();
+    await checkRecurringMessages();
     await retryPendingMemberNotices();
     await retryPendingHostOccurrenceNotices();
   } catch (error) {
