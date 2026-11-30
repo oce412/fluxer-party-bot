@@ -457,6 +457,8 @@ export async function deleteGuildData(guildId) {
       }
     });
     postgresEventsWriteQueue = operation.catch(() => {});
+    postgresScheduledMessagesWriteQueue = operation.catch(() => {});
+    postgresMediaAssetsWriteQueue = operation.catch(() => {});
     await operation;
   }
 
