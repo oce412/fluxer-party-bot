@@ -2847,7 +2847,15 @@ async function checkRecurringMessages() {
         payload.embeds = [{ image: { url: 'attachment://' + asset.filename } }];
       }
 
-      await channel.send(payload);
+      try {
+        await channel.send(payload);
+      } catch (error) {
+        if (!payload.embeds || !isEmbedPermissionError(error)) throw error;
+        const fallback = { ...payload };
+        delete fallback.embeds;
+        if (!fallback.content && schedule.imageUrl) fallback.content = schedule.imageUrl;
+        await channel.send(fallback);
+      }
       const deliveredAt = DateTime.utc();
       schedule.lastSentAt = deliveredAt.toISO({ suppressMilliseconds: true });
       schedule.nextRunAt = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, deliveredAt.toMillis());
