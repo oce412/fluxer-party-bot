@@ -1355,7 +1355,12 @@ async function createRecurringMessageSchedule(message, guildId, values) {
     createdBy: message.author.id,
     lastSentAt: null,
   };
-  await addScheduledMessage(schedule);
+  try {
+    await addScheduledMessage(schedule);
+  } catch (error) {
+    if (values.imageAssetId) await removeMediaAsset(values.imageAssetId).catch(() => {});
+    throw error;
+  }
   await privateResponse(message, t('repeatAdded', {
     id,
     interval: formatDuration(schedule.intervalMinutes, guildId),
@@ -1433,14 +1438,14 @@ async function recurringMessageCommand(message, rawArguments, guildId) {
   const title = fields[1] ?? '';
   const intervalMinutes = parseRecurringInterval(fields[2]);
   const start = parseRecurringStartTime(fields[3]);
-  const requestedZone = fields[4] ?? 'default';
+  const requestedZone = fields[4] || 'default';
   const timeZone = resolveTimeZone(
     start?.timeZoneInput && ['default', '-', ''].includes(requestedZone.toLowerCase()) ? start.timeZoneInput : requestedZone,
     guildId,
   );
   const description = ['-', 'none'].includes((fields[5] ?? '').toLowerCase()) ? '' : (fields[5] ?? '');
   const channelInput = fields[6] ?? 'default';
-  const imageInput = fields[7] ?? '';
+  const imageInput = ['-', 'none'].includes(String(fields[7] ?? '').toLowerCase()) ? '' : (fields[7] ?? '');
 
   if (!title || title.length > 100) {
     await privateResponse(message, t('titleInvalid', {}, guildId));
@@ -1505,6 +1510,8 @@ async function startRecurringMessageWizard(message, guildId) {
   }
   const existing = recurringMessageSessions.get(message.author.id);
   if (existing?.values?.imageAssetId) await removeMediaAsset(existing.values.imageAssetId).catch(() => {});
+  const previousEventSession = eventCreateSessions.get(message.author.id);
+  if (previousEventSession?.values?.imageAssetId) await removeMediaAsset(previousEventSession.values.imageAssetId).catch(() => {});
   const guild = getCollectionItem(client.guilds, guildId)
     ?? getCollectionItem(client.guilds?.cache, guildId)
     ?? await client.guilds.fetch(guildId).catch(() => null);
@@ -1711,7 +1718,8 @@ async function handleRecurringMessageWizardAnswer(message, rawInput) {
     session.values.description = description;
   } else if (step === 'image') {
     const previousAssetId = session.values.imageAssetId;
-    if (skip) {
+    const skipImage = ['-', 'none', 'skip', 'пропустить', 'нет'].includes(normalized);
+    if (skipImage) {
       session.values.imageUrl = null;
       session.values.imageAssetId = null;
       session.values.imageFilename = null;
