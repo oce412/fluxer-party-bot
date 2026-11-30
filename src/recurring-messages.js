@@ -50,7 +50,13 @@ export function nextRecurringRunFromAnchor(startTime, timeZone, intervalMinutes,
     millisecond: 0,
   }, { zone: timeZone });
 
-  if (!anchor.isValid) throw new TypeError('The selected local start time is invalid in this time zone.');
+  if (!anchor.isValid || anchor.toFormat('HH:mm') !== parsed.startTime) {
+    throw new TypeError('The selected local start time is invalid in this time zone.');
+  }
+  if (interval === MAX_INTERVAL_MINUTES) {
+    const next = anchor.toMillis() > nowMillis ? anchor : anchor.plus({ days: 1 });
+    return next.toUTC().toISO({ suppressMilliseconds: true });
+  }
   const intervalMs = interval * 60_000;
   const slotsAfterAnchor = Math.max(0, Math.floor((nowMillis - anchor.toMillis()) / intervalMs) + 1);
   return DateTime.fromMillis(anchor.toMillis() + slotsAfterAnchor * intervalMs, { zone: 'utc' })
@@ -61,12 +67,23 @@ export function nextRecurringRunFromAnchor(startTime, timeZone, intervalMinutes,
  * Advance an existing schedule to the first occurrence after now.
  * Missed deliveries are skipped rather than replayed in a burst after downtime.
  */
-export function nextRecurringRun(nextRunAt, intervalMinutes, nowMillis = Date.now()) {
+export function nextRecurringRun(nextRunAt, intervalMinutes, nowMillis = Date.now(), timeZone = 'UTC') {
   const interval = Number(intervalMinutes);
   const due = Date.parse(nextRunAt);
   if (!Number.isFinite(due) || !Number.isInteger(interval)
     || interval < MIN_INTERVAL_MINUTES || interval > MAX_INTERVAL_MINUTES) {
     throw new TypeError('A valid next-run timestamp and a recurring interval from 5 minutes to 24 hours are required.');
+  }
+  if (interval === MAX_INTERVAL_MINUTES) {
+    let next = DateTime.fromMillis(due, { zone: 'utc' }).setZone(timeZone).plus({ days: 1 });
+    if (!next.isValid) throw new TypeError('A supported time zone is required.');
+    const localNow = DateTime.fromMillis(nowMillis, { zone: timeZone });
+    if (next.toMillis() <= nowMillis) {
+      const elapsedLocalDays = Math.max(0, Math.floor(localNow.startOf('day').diff(next.startOf('day'), 'days').days));
+      next = next.plus({ days: elapsedLocalDays });
+      if (next.toMillis() <= nowMillis) next = next.plus({ days: 1 });
+    }
+    return next.toUTC().toISO({ suppressMilliseconds: true });
   }
   const intervalMs = interval * 60_000;
   let next = due + intervalMs;
