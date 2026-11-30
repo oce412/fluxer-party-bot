@@ -1534,6 +1534,8 @@ async function startRecurringMessageWizard(message, guildId) {
     return;
   }
 
+  const previousEventSession = eventCreateSessions.get(message.author.id);
+  if (previousEventSession?.values?.imageAssetId) await removeMediaAsset(previousEventSession.values.imageAssetId).catch(() => {});
   eventCreateSessions.delete(message.author.id);
   setupSessions.delete(message.author.id);
   hostManageSessions.delete(message.author.id);
@@ -3218,7 +3220,7 @@ async function checkRecurringMessages() {
       const channel = await client.channels.fetch(schedule.channelId);
       if (!channel?.isTextBased?.()) throw new Error('The saved recurring-message channel is unavailable.');
 
-      const followingRun = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, now.toMillis());
+      const followingRun = nextRecurringRun(schedule.nextRunAt, schedule.intervalMinutes, now.toMillis(), schedule.timeZone ?? 'UTC');
       const imageAsset = schedule.mediaAssetId ? getMediaAsset(schedule.mediaAssetId) : null;
       if (schedule.mediaAssetId && !imageAsset) throw new Error('The saved recurring-message image asset is missing.');
       const embed = buildRecurringMessageEmbed({
