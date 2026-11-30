@@ -40,7 +40,7 @@ test('anchors to the selected local clock time and accepts a start time already 
   );
   assert.equal(
     nextRecurringRunFromAnchor('1:00', 'UTC+3', 1440, now),
-    '2026-12-01T22:00:00.000Z', // 01:00 local tomorrow
+    '2026-11-30T22:00:00Z', // 01:00 local tomorrow
   );
 });
 
