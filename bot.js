@@ -1593,6 +1593,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
 
   if (['cancel', 'отмена', 'стоп', 'stop'].includes(normalized)) {
     eventCreateSessions.delete(userId);
+    if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
     clearDmGuildContext(dmGuildContexts, userId);
     await message.author.send(t('createWizardCancelled', {}, guildId));
     return;
@@ -1738,6 +1739,7 @@ async function handleEventCreateWizardAnswer(message, rawInput) {
     }
     if (['no', 'n', 'нет', 'abort', 'отменить'].includes(normalized)) {
       eventCreateSessions.delete(userId);
+      if (session.values.imageAssetId) await removeMediaAsset(session.values.imageAssetId).catch(() => {});
       clearDmGuildContext(dmGuildContexts, userId);
       await message.author.send(t('createWizardCancelled', {}, guildId));
       return;
